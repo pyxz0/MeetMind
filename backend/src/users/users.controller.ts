@@ -1,3 +1,4 @@
+import { RequireTenantContext } from '../auth/auth.decorators';
 import {
   Body,
   Controller,
@@ -30,6 +31,7 @@ export class UsersController {
    * 必须声明在 `:id` 相关路由之前，避免被当成 id 参数解析。
    */
   @Get('contacts')
+  @RequireTenantContext()
   contacts(@CurrentUser() user: AuthenticatedUser) {
     return this.usersService.listContacts(user);
   }
@@ -49,6 +51,7 @@ export class UsersController {
 
   /** 用户列表，供分享时挑选接收人、以及管理员管人 */
   @Get()
+  @RequireTenantContext()
   @RequirePermissions(PERMISSIONS.USER_READ)
   list(
     @CurrentUser() user: AuthenticatedUser,
@@ -60,14 +63,14 @@ export class UsersController {
 
   /** 新建账号（管理员及以上） */
   @Post()
-  @RequirePermissions(PERMISSIONS.USER_MANAGE)
+  @RequireRoles('SUPER_ADMIN')
   create(@CurrentUser() user: AuthenticatedUser, @Body() dto: CreateUserDto) {
     return this.usersService.create(user, dto);
   }
 
   /** 修改资料、手机号、角色或启用状态 */
   @Patch(':id')
-  @RequirePermissions(PERMISSIONS.USER_MANAGE)
+  @RequireRoles('SUPER_ADMIN')
   update(
     @CurrentUser() user: AuthenticatedUser,
     @Param('id', ParseIntPipe) id: number,
@@ -78,7 +81,7 @@ export class UsersController {
 
   /** 删除账号 */
   @Delete(':id')
-  @RequirePermissions(PERMISSIONS.USER_MANAGE)
+  @RequireRoles('SUPER_ADMIN')
   remove(
     @CurrentUser() user: AuthenticatedUser,
     @Param('id', ParseIntPipe) id: number,
@@ -105,7 +108,7 @@ export class UsersController {
    * 事后也无法证明是本人操作的。这里只发链接，新密码由本人设置。
    */
   @Post(':id/password-reset')
-  @RequirePermissions(PERMISSIONS.USER_MANAGE)
+  @RequireRoles('SUPER_ADMIN')
   issuePasswordReset(
     @CurrentUser() user: AuthenticatedUser,
     @Param('id', ParseIntPipe) id: number,

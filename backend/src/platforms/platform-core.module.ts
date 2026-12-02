@@ -3,6 +3,7 @@ import { TencentPlatformProvider } from './providers/tencent.provider';
 import { MockPlatformProvider } from './providers/mock.provider';
 import { DisabledPlatformProvider } from './providers/disabled.provider';
 import type { MeetingPlatformProvider } from './platform-provider';
+import { TencentTicketService } from './tencent-ticket.service';
 
 /** 注入令牌：业务层注入它，而不是注入具体厂商的类 */
 export const PLATFORM_PROVIDER = 'MEETING_PLATFORM_PROVIDER';
@@ -17,6 +18,7 @@ export const PLATFORM_PROVIDER = 'MEETING_PLATFORM_PROVIDER';
  */
 @Module({
   providers: [
+    TencentTicketService,
     TencentPlatformProvider,
     MockPlatformProvider,
     DisabledPlatformProvider,
@@ -48,6 +50,6 @@ export const PLATFORM_PROVIDER = 'MEETING_PLATFORM_PROVIDER';
       },
     },
   ],
-  exports: [PLATFORM_PROVIDER],
+  exports: [PLATFORM_PROVIDER, TencentTicketService],
 })
 export class PlatformCoreModule {}

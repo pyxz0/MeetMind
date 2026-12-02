@@ -1,4 +1,6 @@
-﻿import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { visibleMeetingScope } from '../meetings/meetings.scope';
+import { readableMeetingIds } from '../meetings/resource-scope';
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../common/prisma.service';
 import { JobRunService } from '../system/job-run.service';
@@ -245,6 +247,7 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
         ]);
 
         for (const userId of recipients) {
+          if (!(await readableMeetingIds(this.prisma, userId, [meeting.id])).has(meeting.id)) continue;
           rows.push({
             tenantId: meeting.tenantId,
             userId,
@@ -328,7 +331,8 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
           ? [row.reviewerId]
           : row.todo.meeting.leaders.map((leader) => leader.userId);
 
-        const targets = [...new Set(recipients)];
+        const targets: number[] = [];
+        for (const userId of new Set(recipients)) if ((await readableMeetingIds(this.prisma, userId, [row.todo.meetingId])).has(row.todo.meetingId)) targets.push(userId);
 
         if (!targets.length) continue;
 
@@ -376,7 +380,7 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
       notices,
     ] = await Promise.all([
         this.prisma.meetingLeader.findMany({
-          where: { userId: user.id },
+          where: { userId: user.id, meeting: this.visibleMeetingWhere(user) },
           select: {
             createdAt: true,
             meeting: { select: { id: true, title: true } },
@@ -385,7 +389,7 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
           take: 100,
         }),
         this.prisma.meetingMember.findMany({
-          where: { userId: user.id },
+          where: { userId: user.id, meeting: this.visibleMeetingWhere(user) },
           select: {
             createdAt: true,
             meeting: { select: { id: true, title: true } },
@@ -394,7 +398,7 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
           take: 100,
         }),
         this.prisma.meetingShare.findMany({
-          where: { userId: user.id },
+          where: { userId: user.id, meeting: this.visibleMeetingWhere(user) },
           select: {
             createdAt: true,
             permission: true,
@@ -412,11 +416,11 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
           select: { inboxSeenAt: true },
         }),
         this.prisma.inboxRead.findMany({
-          where: { userId: user.id },
+          where: { userId: user.id, tenantId: user.activeTenantId },
           select: { itemKey: true },
         }),
         this.prisma.meetingNotice.findMany({
-          where: { userId: user.id },
+          where: { userId: user.id, meeting: this.visibleMeetingWhere(user) },
           select: {
             id: true,
             content: true,
@@ -431,7 +435,7 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
     const seenAtDate = seenAt?.inboxSeenAt ?? null
 
     /** 已单独点开过的通知 */
-    const readKeys = new Set(readRows.map((row) => row.itemKey));
+    const readKeys = new Set(readRows.map((row) => row.itemKey.replace(/^(leader|member|share)-(\d+)-\d+$/, '$1-$2')));
 
     const isRead = (createdAt: Date) =>
       !!seenAtDate && createdAt.getTime() <= seenAtDate.getTime();
@@ -449,8 +453,8 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
         createdAt: row.createdAt.toISOString(),
         read: false,
       })),
-      ...leaders.map((row, index) => ({
-        key: `leader-${row.meeting.id}-${index}`,
+      ...leaders.map((row) => ({
+        key: `leader-${row.meeting.id}`,
         type: 'leader' as const,
         meetingId: row.meeting.id,
         meetingTitle: row.meeting.title,
@@ -461,8 +465,8 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
         createdAt: row.createdAt.toISOString(),
         read: isRead(row.createdAt),
       })),
-      ...members.map((row, index) => ({
-        key: `member-${row.meeting.id}-${index}`,
+      ...members.map((row) => ({
+        key: `member-${row.meeting.id}`,
         type: 'member' as const,
         meetingId: row.meeting.id,
         meetingTitle: row.meeting.title,
@@ -473,8 +477,8 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
         createdAt: row.createdAt.toISOString(),
         read: isRead(row.createdAt),
       })),
-      ...shares.map((row, index) => ({
-        key: `share-${row.meeting.id}-${index}`,
+      ...shares.map((row) => ({
+        key: `share-${row.meeting.id}`,
         type: 'share' as const,
         meetingId: row.meeting.id,
         meetingTitle: row.meeting.title,
@@ -521,34 +525,15 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
 
   /** 标记通知已读：传 keys 只标记这几条，不传则全部标记已读 */
   async markRead(user: AuthenticatedUser, keys?: string[]) {
-    const targets = Array.isArray(keys)
-      ? [...new Set(keys)].filter((k) => typeof k === 'string' && k)
-      : [];
-
-    if (targets.length) {
-      await this.prisma.inboxRead.createMany({
-        data: targets.map((itemKey) => ({
-          tenantId: user.activeTenantId,
-          userId: user.id,
-          itemKey,
-        })),
-        // 重复点击同一条不报错
-        skipDuplicates: true,
-      });
-
-      const { unreadCount } = await this.getInbox(user);
-
-      return { unreadCount };
-    }
-
-    const now = new Date();
-
-    await this.prisma.user.update({
-      where: { id: user.id },
-      data: { inboxSeenAt: now },
+    const inbox = await this.getInbox(user);
+    const visible = new Set(inbox.notifications.map((item) => item.key));
+    const targets = keys?.length ? [...new Set(keys)].filter((key) => visible.has(key)) : [...visible];
+    if (targets.length) await this.prisma.inboxRead.createMany({
+      data: targets.map((itemKey) => ({ tenantId: user.activeTenantId, userId: user.id, itemKey })),
+      skipDuplicates: true,
     });
-
-    return { seenAt: now.toISOString(), unreadCount: 0 };
+    const { unreadCount } = await this.getInbox(user);
+    return { seenAt: new Date().toISOString(), unreadCount };
   }
 
   /** 兼容旧调用：全部标记已读 */
@@ -718,10 +703,11 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
     user: AuthenticatedUser,
   ): Prisma.MeetingWhereInput {
     if (hasTenantWideMeetingAccess(user)) {
-      return {};
+      return { tenantId: user.activeTenantId };
     }
 
     return {
+      tenantId: user.activeTenantId,
       OR: [
         { ownerId: user.id },
         { leaders: { some: { userId: user.id } } },
@@ -829,20 +815,7 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** 可见会议范围，与会议列表保持一致 */
-  private visibleMeetingWhere(
-    user: AuthenticatedUser,
-  ): Prisma.MeetingWhereInput {
-    if (hasTenantWideMeetingAccess(user)) {
-      return {};
-    }
-
-    return {
-      OR: [
-        { ownerId: user.id },
-        { leaders: { some: { userId: user.id } } },
-        { members: { some: { userId: user.id } } },
-        { shares: { some: { userId: user.id } } },
-      ],
-    };
+  private visibleMeetingWhere(user: AuthenticatedUser): Prisma.MeetingWhereInput {
+    return visibleMeetingScope(user);
   }
 }

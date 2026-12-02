@@ -1,6 +1,15 @@
-import axios from 'axios'
+import axios, { CanceledError } from 'axios'
+import { clearRequestContext, requestContext } from './request-context'
+
+declare module 'axios' {
+  export interface InternalAxiosRequestConfig { contextKey?: string }
+}
 
 const TOKEN_KEY = 'meetmind.token'
+const responseContextKey = (url?: string) => {
+  const context = requestContext()
+  return /^\/(messages|friends)(\/|$)/.test(url ?? '') ? context.token ?? '' : context.key
+}
 
 /**
  * 统一的 axios 实例。
@@ -20,7 +29,9 @@ const api = axios.create({
 })
 
 api.interceptors.request.use((config) => {
-  const token = localStorage.getItem(TOKEN_KEY)
+  const { token, tenantId } = requestContext()
+  config.contextKey = responseContextKey(config.url)
+  if (tenantId) config.headers['X-Tenant-Id'] = tenantId
 
   if (token) {
     config.headers = config.headers ?? {}
@@ -31,9 +42,14 @@ api.interceptors.request.use((config) => {
 })
 
 api.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    if (response.config.contextKey !== responseContextKey(response.config.url)) throw new CanceledError('请求空间已改变')
+    return response
+  },
   (error) => {
+    if (error?.config?.contextKey !== undefined && error.config.contextKey !== responseContextKey(error.config.url)) return Promise.reject(new CanceledError('请求空间已改变'))
     const status = error?.response?.status
+    if (error?.response?.data?.code === 'TENANT_ACCESS_REVOKED') window.dispatchEvent(new Event('meetmind:space-unavailable'))
 
     /**
      * 401 表示登录失效：清理本地 token 并回登录页。
@@ -45,6 +61,7 @@ api.interceptors.response.use(
     const isAuthEndpoint = url.includes('/auth/login') || url.includes('/auth/register')
 
     if (status === 401 && !isAuthEndpoint) {
+      clearRequestContext()
       localStorage.removeItem(TOKEN_KEY)
 
       const current = window.location.pathname + window.location.search

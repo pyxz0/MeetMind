@@ -4,6 +4,8 @@ import type { AuthenticatedUser } from '../auth/auth.decorators';
 
 /** 一条审计记录 */
 export interface AuditEntry {
+  /** 实际资源空间；账号和系统动作显式传 null，禁止借用浏览空间。 */
+  tenantId: string | null;
   /** 动作标识，形如 meeting.delete / user.update_role */
   action: string;
   /** 资源类型：meeting / user / share */
@@ -43,13 +45,7 @@ export class AuditService {
       await this.prisma.auditLog.create({
         data: {
           actorId: actor?.id ?? null,
-          /**
-           * 系统动作（actor 为 null）没有归属企业，留空。
-           *
-           * 这一列是可空的：硬塞一个租户进去会让那家企业的审计导出里
-           * 混进别人的系统日志。企业视角查询时按 tenantId 过滤，NULL 自然被排除。
-           */
-          tenantId: actor?.activeTenantId,
+          tenantId: entry.tenantId,
           impersonatedBy: actor?.impersonatedBy ?? null,
           action: entry.action,
           resourceType: entry.resourceType,
@@ -72,7 +68,7 @@ export class AuditService {
   }
 
   /** 分页查询审计日志（管理员） */
-  async list(query: {
+  async list(tenantId: string, query: {
     page?: number;
     pageSize?: number;
     action?: string;
@@ -83,6 +79,7 @@ export class AuditService {
     const pageSize = Math.min(100, Math.max(1, Math.trunc(query.pageSize ?? 20)));
 
     const where = {
+      tenantId,
       ...(query.action ? { action: { contains: query.action } } : {}),
       ...(query.resourceType ? { resourceType: query.resourceType } : {}),
       ...(query.actorId ? { actorId: query.actorId } : {}),

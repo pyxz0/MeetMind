@@ -46,7 +46,7 @@ services:
       target: deps
       args:
         NODE_IMAGE: ${NODE_IMAGE:-node:24-alpine}
-    command: ["npx", "prisma", "migrate", "deploy"]
+    command: ["npx", "prisma", "migrate", "deploy", "--config", "prisma7.config.ts"]
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-meetmind}:${POSTGRES_PASSWORD:-meetmind}@db:5432/${POSTGRES_DB:-meetmind}?schema=public
       TZ: Asia/Shanghai
@@ -76,10 +76,9 @@ services:
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
       PORT: 3000
-      # Node 单进程只能用满一个核。2 核机器开 2 个 worker，读接口吞吐约翻倍。
-      # 代价：进程内计数器（限流、AI 日配额）每个 worker 各算一份，
-      # 实际额度会乘以 worker 数；定时任务只由 0 号 worker 执行。
-      APP_WORKERS: ${APP_WORKERS:-2}
+      # 转写/生成任务目前由进程内执行，启用独立队列前保持单 worker。
+      # 多 worker 重启时的任务恢复会干扰其他 worker 正在处理的任务。
+      APP_WORKERS: ${APP_WORKERS:-1}
       TZ: Asia/Shanghai
 
       # 邮件里拼链接用（重置密码、会议提醒、待办逾期）。
@@ -103,11 +102,24 @@ services:
       TENCENT_MEETING_SECRET_KEY: ${TENCENT_MEETING_SECRET_KEY:-}
       TENCENT_MEETING_USER_ID: ${TENCENT_MEETING_USER_ID:-}
       TENCENT_MEETING_WEBHOOK_TOKEN: ${TENCENT_MEETING_WEBHOOK_TOKEN:-}
+      TENCENT_MEETING_WEBHOOK_AES_KEY: ${TENCENT_MEETING_WEBHOOK_AES_KEY:-}
+      TENCENT_MEETING_STS_AUTO: ${TENCENT_MEETING_STS_AUTO:-true}
+      TENCENT_MEETING_STS_TOKEN: ${TENCENT_MEETING_STS_TOKEN:-}
       TENCENT_MEETING_OWNER_PHONE: ${TENCENT_MEETING_OWNER_PHONE:-}
+      TENCENT_MEETING_TENANT_ID: ${TENCENT_MEETING_TENANT_ID:-}
+      TRTC_ENABLED: ${TRTC_ENABLED:-false}
+      TRTC_SDK_APP_ID: ${TRTC_SDK_APP_ID:-}
+      TRTC_SDK_SECRET_KEY: ${TRTC_SDK_SECRET_KEY:-}
+      TRTC_PRIVATE_MAP_KEY_ENABLED: ${TRTC_PRIVATE_MAP_KEY_ENABLED:-false}
+      TRTC_API_SECRET_ID: ${TRTC_API_SECRET_ID:-}
+      TRTC_API_SECRET_KEY: ${TRTC_API_SECRET_KEY:-}
+      TRTC_MAX_PARTICIPANTS: ${TRTC_MAX_PARTICIPANTS:-8}
 
       # 腾讯云语音识别（录音文件识别）。是云账号的 API 密钥，
       # 与上面会议应用的 SecretId/Key 是两套东西，别混。
       # 配齐这两个后启动日志会从「转写通道：mock」变成「tencent」。
+      ASR_PROVIDER: ${ASR_PROVIDER:-}
+      ASR_URL_SECRET: ${ASR_URL_SECRET:-}
       TENCENT_SECRET_ID: ${TENCENT_SECRET_ID:-}
       TENCENT_SECRET_KEY: ${TENCENT_SECRET_KEY:-}
       TENCENT_ASR_REGION: ${TENCENT_ASR_REGION:-ap-guangzhou}

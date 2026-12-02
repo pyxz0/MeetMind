@@ -10,13 +10,14 @@ import {
 import OpenAI from 'openai';
 import { createHash } from 'node:crypto';
 import { NotFoundException } from '@nestjs/common';
-import { hasTenantWideMeetingAccess } from '../meetings/meetings.access';
+import { canAccessTenantJob } from '../meetings/resource-scope';
 import { resolveMeetingSpace } from '../meetings/meetings.invite';
 import { PrismaService } from '../common/prisma.service';
 import type { AuthenticatedUser } from '../auth/auth.decorators';
 import { cstDayKey } from '../common/datetime';
 import { assertCanRead, assertCanWrite } from '../meetings/meetings.access';
 import { buildAskSystemPrompt } from './meeting-context';
+import { aiEvidence, EVIDENCE_PROMPT } from '../meetings/minutes-evidence';
 
 @Injectable()
 export class AiService {
@@ -30,7 +31,7 @@ export class AiService {
   ) {
     this.client = new OpenAI({
       apiKey: process.env.DEEPSEEK_API_KEY,
-      baseURL: 'https://api.deepseek.com',
+      baseURL: process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com',
     });
   }
 
@@ -139,6 +140,7 @@ deadline：截止时间
 9. 不允许编造会议中不存在的信息。
 10. 必须输出 JSON。
 11. 不要输出 Markdown。
+${EVIDENCE_PROMPT}
 `,
             },
             {
@@ -191,6 +193,7 @@ deadline：截止时间
                 ) => ({
                   content: decision,
                   sortOrder: index,
+                  evidence: aiEvidence(content, data.evidence, 'decision', index),
                 }),
               ),
             },
@@ -210,6 +213,7 @@ deadline：截止时间
                   index: number,
                 ) => ({
                   content: todo.task,
+                  evidence: aiEvidence(content, data.evidence, 'todo', index),
                   assignee:
                     todo.assignee || '未指定',
                   deadline:
@@ -328,6 +332,10 @@ deadline：截止时间
       throw new Error('会议原文为空，无法重新生成');
     }
 
+    if (meeting.minutesVersion > 0) {
+      throw new BadRequestException('这份纪要已经人工修订，请在核对面板继续编辑，避免覆盖历史结论和行动项');
+    }
+
     /**
      * 抢占这场会议。同时点两次「重新生成」时，只让一个进去 ——
      * 否则两次调用都会先删掉旧纪要再各自重建，最后留下谁的待办全靠时序。
@@ -341,6 +349,8 @@ deadline：截止时间
     const claimed = await this.prisma.meeting.updateMany({
       where: {
         id,
+        minutesVersion: 0,
+        updatedAt: meeting.updatedAt,
         OR: [
           { status: { not: 'PROCESSING' } },
           { updatedAt: { lt: staleBefore } },
@@ -353,23 +363,13 @@ deadline：截止时间
       throw new ConflictException('这场会议正在重新生成，请稍后再试');
     }
 
+    return this.buildSummaryForMeeting(meeting);
+  }
+
+  /** 已抢占会议后生成；AI 失败时保留原有结论，成功后原子替换。 */
+  private async buildSummaryForMeeting(meeting: { id: number; content: string }) {
+    const { id } = meeting;
     try {
-      /**
-       * 删掉旧的 AI 结果，防止重新生成后出现重复的决策和待办。
-       * （状态已在上面用 CAS 置为 PROCESSING，这里不再重复 update）
-       */
-      await this.prisma.decision.deleteMany({
-        where: {
-          meetingId: id,
-        },
-      });
-
-      await this.prisma.todo.deleteMany({
-        where: {
-          meetingId: id,
-        },
-      });
-
       /**
        * 第二步：调用 DeepSeek。
        */
@@ -416,6 +416,7 @@ deadline：截止时间
 9. 不允许编造会议中不存在的信息。
 10. 必须输出 JSON。
 11. 不要输出 Markdown。
+${EVIDENCE_PROMPT}
 `,
             },
             {
@@ -455,6 +456,7 @@ deadline：截止时间
             status: 'READY',
 
             decisions: {
+              deleteMany: {},
               create: (
                 Array.isArray(data.decisions)
                   ? data.decisions
@@ -466,11 +468,13 @@ deadline：截止时间
                 ) => ({
                   content: decision,
                   sortOrder: index,
+                  evidence: aiEvidence(meeting.content, data.evidence, 'decision', index),
                 }),
               ),
             },
 
             todos: {
+              deleteMany: {},
               create: (
                 Array.isArray(data.todos)
                   ? data.todos
@@ -485,6 +489,7 @@ deadline：截止时间
                   index: number,
                 ) => ({
                   content: todo.task,
+                  evidence: aiEvidence(meeting.content, data.evidence, 'todo', index),
                   assignee:
                     todo.assignee || '未指定',
                   deadline:
@@ -583,6 +588,8 @@ deadline：截止时间
     user: AuthenticatedUser,
     /** 会议要落到哪个空间；不传 = 当前空间 */
     tenantId?: string,
+    meetingId?: number,
+    expectedSource?: { content: string; audioUrl: string | null },
   ) {
     const trimmed = content?.trim() ?? '';
 
@@ -596,7 +603,9 @@ deadline：截止时间
      * 任务的 tenantId 必须和它将要创建的会议一致，否则按租户恢复任务时会错位
      * （见 runGeneration 里的说明）。校验不通过抛 404，不消耗额度。
      */
-    const space = resolveMeetingSpace(user, tenantId);
+    const space = meetingId
+      ? await assertCanWrite(this.prisma, user, meetingId)
+      : resolveMeetingSpace(user, tenantId);
 
     this.consumeGenerateQuota(user.id);
 
@@ -613,14 +622,18 @@ deadline：截止时间
      */
     const { generation, reused } = await this.prisma.$transaction(
       async (tx) => {
-        const lockKey = `meeting-gen:${user.id}:${contentHash}`;
+        const lockKey = meetingId
+          ? `meeting-gen:meeting:${meetingId}`
+          : `meeting-gen:${space.tenantId}:${user.id}:${contentHash}`;
 
-        await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
 
         const running = await tx.meetingGeneration.findFirst({
           where: {
             userId: user.id,
             contentHash,
+            tenantId: space.tenantId,
+            meetingId: meetingId ?? null,
             status: { in: ['PENDING', 'RUNNING'] },
           },
           select: { id: true, meetingId: true, status: true },
@@ -630,6 +643,24 @@ deadline：截止时间
           return { generation: running, reused: true };
         }
 
+        if (meetingId) {
+          const claimed = await tx.meeting.updateMany({
+            where: {
+              id: meetingId,
+              ...(expectedSource ? { content: expectedSource.content, audioUrl: expectedSource.audioUrl } : {}),
+              minutesVersion: 0,
+              status: { not: 'PROCESSING' },
+              OR: [{ summary: null }, { summary: '' }],
+              decisions: { none: {} },
+              todos: { none: {} },
+            },
+            data: { content: trimmed, status: 'PROCESSING' },
+          });
+          if (!claimed.count) {
+            throw new ConflictException('会议正在生成或已有纪要、行动项，请回到会议详情继续处理');
+          }
+        }
+
         const created = await tx.meetingGeneration.create({
           // 任务和它将要创建的会议必须同租户，否则按租户恢复任务时会错位
           data: {
@@ -637,6 +668,7 @@ deadline：截止时间
             tenantId: space.tenantId,
             contentHash,
             status: 'PENDING',
+            meetingId: meetingId ?? null,
           },
           select: { id: true, meetingId: true, status: true },
         });
@@ -647,7 +679,7 @@ deadline：截止时间
 
     // 后台执行，不阻塞 HTTP 响应；复用的任务不能重复跑
     if (!reused) {
-      void this.runGeneration(generation.id, content, user, space.tenantId);
+      void this.runGeneration(generation.id, trimmed, user, space.tenantId, meetingId);
     }
 
     return { ...generation, reused };
@@ -660,6 +692,7 @@ deadline：截止时间
     user: AuthenticatedUser,
     /** 与任务上的 tenantId 一致，用来创建会议 */
     tenantId: string,
+    meetingId?: number,
   ) {
     await this.prisma.meetingGeneration.update({
       where: { id: generationId },
@@ -667,7 +700,9 @@ deadline：截止时间
     });
 
     try {
-      const meeting = await this.generateMeetingSummary(content, user, tenantId);
+      const meeting = meetingId
+        ? await this.buildSummaryForMeeting({ id: meetingId, content })
+        : await this.generateMeetingSummary(content, user, tenantId);
 
       await this.prisma.meetingGeneration.update({
         where: { id: generationId },
@@ -700,6 +735,7 @@ deadline：截止时间
       select: {
         id: true,
         userId: true,
+        tenantId: true,
         meetingId: true,
         status: true,
         error: true,
@@ -712,7 +748,9 @@ deadline：截止时间
       throw new NotFoundException('生成任务不存在');
     }
 
-    if (generation.userId !== user.id && !hasTenantWideMeetingAccess(user)) {
+    if (generation.meetingId && generation.userId === user.id) {
+      await assertCanRead(this.prisma, user, generation.meetingId);
+    } else if (!canAccessTenantJob(user, generation)) {
       // 与会议一致：无权访问返回 404，避免探测任务是否存在
       throw new NotFoundException('生成任务不存在');
     }

@@ -1,13 +1,14 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watchEffect } from 'vue'
+import { computed, onMounted, onBeforeUnmount, ref, watch, watchEffect } from 'vue'
+import { useRoute, useRouter, onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
+import { useSpaceLeaveGuard } from '../composables/spaceLeaveGuard'
+import { canCaptureMeeting } from '../utils/meetingCapture'
 import { ElMessage } from 'element-plus'
-import {
-  generateMeeting,
-  createDraftMeeting,
-  type MeetingResult,
-} from '../api/meeting'
-
-import { useDraftStore } from '../composables/draftStore'
+import { generateMeeting, getMeeting, saveMeetingContent, type MeetingResult } from '../api/meeting'
+import { processMeetingRecording } from '../api/asr'
+import { useRecordingReadiness } from '../composables/useRecordingReadiness'
+import { authStore } from '../stores/auth'
+import { findRecordingDrafts, deleteRecordingDraft, type RecordingDraft } from '../utils/recordingDraft'
 import { syncRecordingStatus } from '../composables/recordingStatus'
 import { useMeetingTimer } from '../composables/useMeetingTimer'
 import { useMediaRecorder } from '../composables/useMediaRecorder'
@@ -15,403 +16,196 @@ import { useSpeechRecognition } from '../composables/useSpeechRecognition'
 import { useTranscriptComposer } from '../composables/useTranscriptComposer'
 import MeetingResultComponent from '../components/MeetingResult.vue'
 
-defineOptions({ name: 'MinutesInstant' })
-
-const draftStore = useDraftStore()
-
-/* =========================
-   会议计时
-   ========================= */
-
-const {
-  duration: meetingDuration,
-  format: formatMeetingDuration,
-  start: startMeetingTimer,
-  stop: stopMeetingTimer,
-  begin: beginMeetingClock,
-  resume: resumeMeetingClock,
-  freeze: freezeMeetingClock,
-  reset: resetMeetingClock,
-} = useMeetingTimer()
-
-/* =========================
-   会议录音（MediaRecorder）
-   ========================= */
-
-const {
-  audioSupported,
-  isAudioRecording,
-  audioBlocked,
-  start: startAudioRecording,
-  pause: pauseAudioRecording,
-  resume: resumeAudioRecording,
-  finalize: finalizeAudioRecording,
-  stopInBackground: stopAudioRecordingInBackground,
-  clearPending: clearPendingAudio,
-  reset: resetPendingAudio,
-  release: releaseMicrophone,
-  hasPendingAudio,
-  upload: uploadRecordedAudio,
-} = useMediaRecorder()
-
-/* =========================
-   会议原文
-   ========================= */
-
-const {
-  content: meetingContent,
-  append: appendTranscript,
-  resetMinuteMark,
-  clear: clearTranscript,
-} = useTranscriptComposer({ duration: meetingDuration, isAudioRecording })
-
-/* =========================
-   语音识别
-   ========================= */
-
-/** 麦克风被拒绝时的收尾：停表并提示，避免界面显示还在计时。 */
-const handleSpeechBlocked = () => {
-  freezeMeetingClock()
-
-  ElMessage.error('无法使用麦克风，请允许浏览器访问麦克风')
-}
-
-const {
-  speechSupported,
-  isRecording,
-  isPaused,
-  interimTranscript,
-  ensure: ensureSpeechRecognition,
-  start: startRecognition,
-  pause: pauseRecognition,
-  resume: resumeRecognition,
-  stop: stopRecognition,
-  flush: flushInterimTranscript,
-  dispose: disposeSpeechRecognition,
-} = useSpeechRecognition({
-  onFinalText: appendTranscript,
-  onBlocked: handleSpeechBlocked,
-})
-
-/* =========================
-   AI 结果 / 请求状态
-   ========================= */
-
-const result = ref<MeetingResult | null>(null)
-
+defineOptions({ name: 'MeetingRecorder' })
+const route = useRoute()
+const router = useRouter()
+const meetingId = Number(route.params.id)
+const sourceMeeting = ref<MeetingResult | null>(null)
+const savedContent = ref('')
+const canCapture = computed(() => canCaptureMeeting(sourceMeeting.value))
+const errorText = (error: any) => error?.response?.data?.message ?? error?.message ?? '操作失败，请重试'
 const loading = ref(false)
-
 const draftSaving = ref(false)
-
-/**
- * 开始会议语音识别与录音。
- */
-const handleStartRecording = async () => {
-  ensureSpeechRecognition()
-
-  if (!speechSupported.value) {
-    ElMessage.warning(
-      '当前浏览器暂不支持语音识别，请更换支持 SpeechRecognition 的浏览器'
-    )
-
-    return
-  }
-
-  if (isRecording.value) {
-    return
-  }
-
-  interimTranscript.value = ''
-  isRecording.value = true
-  isPaused.value = false
-
-  // 累计时长清零并记录本段计时起点；新一场会议从第 0 分钟重新打标记
-  beginMeetingClock()
-  resetMinuteMark()
-
-  // 先起录音：麦克风授权是异步的，若拒绝也只降级为“无音频”，不影响转写
-  clearPendingAudio()
-  const audioStarted = await startAudioRecording()
-
-  startMeetingTimer()
-
-  try {
-    startRecognition()
-
-    if (audioStarted) {
-      ElMessage.success('已开始实时语音转文字，并同步录制会议音频')
-    } else if (!audioSupported) {
-      ElMessage.success('已开始实时语音转文字（当前浏览器不支持录音）')
-    } else {
-      ElMessage.warning('已开始转写，但麦克风不可用，本次会议不会保存音频')
-    }
-  } catch (error) {
-    console.error('启动语音识别失败：', error)
-
-    isRecording.value = false
-    stopMeetingTimer()
-
-    // 转写没起来就不该继续占用麦克风
-    releaseMicrophone()
-
-    ElMessage.error('语音识别启动失败，请重试')
-  }
-}
-
-/**
- * 暂停会议语音识别。
- *
- * 暂停期间不转写、计时冻结、录音暂停，已识别的内容全部保留。
- */
-const handlePauseRecording = () => {
-  if (!isRecording.value || isPaused.value) {
-    return
-  }
-
-  // 冻结计时：把本段已走过的秒数累加进总时长
-  freezeMeetingClock()
-
-  // 暂停瞬间的中间结果必须落定，否则这句话会丢
-  flushInterimTranscript()
-
-  pauseRecognition()
-
-  // 录音与转写同一时刻暂停，音频时间轴才能和文字对得上
-  pauseAudioRecording()
-
-  isPaused.value = true
-
-  ElMessage.info('已暂停转写与录音，计时同步暂停')
-}
-
-/**
- * 恢复会议语音识别，继续追加到同一篇会议原文。
- */
-const handleResumeRecording = () => {
-  if (!isRecording.value || !isPaused.value) {
-    return
-  }
-
-  // 重新开始累计计时
-  resumeMeetingClock()
-
-  startMeetingTimer()
-
-  // 录音与转写同时恢复
-  resumeAudioRecording()
-
-  try {
-    resumeRecognition()
-
-    ElMessage.success('已恢复转写与录音')
-  } catch (error) {
-    console.error('恢复语音识别失败：', error)
-
-    // 恢复失败则回退到暂停态，保证界面与服务状态一致
-    isPaused.value = true
-    freezeMeetingClock()
-
-    ElMessage.error('恢复转写失败，请重试')
-  }
-}
-
-/**
- * 结束会议并自动生成 AI 会议纪要。
- */
-const handleFinishMeeting = async () => {
-  handleStopRecording()
-
-  // 等录音收拢完成，拿到本次会议的音频
-  await finalizeAudioRecording()
-
-  if (!meetingContent.value.trim()) {
-    ElMessage.warning('暂未识别到会议内容')
-
-    resetPendingAudio()
-
-    return
-  }
-
-  loading.value = true
-
-  try {
-    const meeting = await generateMeeting({
-      content: meetingContent.value,
-    })
-
-    if (!meeting || !meeting.id) {
-      throw new Error('后端未返回会议 ID，无法关联录音')
-    }
-
-    result.value = meeting
-
-    ElMessage.success('会议结束，AI 纪要已生成')
-
-    // 纪要已生成，再把录音挂到这条会议记录上
-    await uploadRecordedAudio(meeting.id, '会议录音已保存')
-  } catch (error) {
-    console.error(error)
-
-    ElMessage.error('AI 纪要生成失败，请检查后端服务是否正常')
-  } finally {
-    loading.value = false
-    resetPendingAudio()
-  }
-}
-
-/**
- * 停止会议语音识别与录音。
- *
- * 录音是异步收拢的，不能阻塞调用方去发起纪要生成，
- * 因此这里只把音频交给后台暂存，等调用方拿到会议 ID 再上传。
- */
-const handleStopRecording = () => {
-  if (!isRecording.value) {
-    return
-  }
-
-  // 结束前的中间结果同样要落定
-  flushInterimTranscript()
-
-  // 必须在重置时长之前取 duration，上传时要用它作为音频时长
-  const audioDuration = meetingDuration.value
-
-  stopRecognition()
-
-  // 不 await：调用方需要立刻拿到控制权去发起纪要生成
-  stopAudioRecordingInBackground(audioDuration)
-
-  resetMeetingClock()
-
-  ElMessage.info('已停止实时语音转文字')
-}
-
-/** 将当前会议原文手动保存到草稿箱 */
-const handleSaveDraft = async () => {
-  if (isRecording.value) {
-    handleStopRecording()
-
-    // 草稿同样保留录音，便于之后回听补齐纪要
-    await finalizeAudioRecording()
-  }
-
-  if (!meetingContent.value.trim()) {
-    ElMessage.warning('请先输入或录入会议内容')
-    return
-  }
-
-  draftSaving.value = true
-
-  try {
-    const draft = await createDraftMeeting({
-      title: '会议草稿',
-      content: meetingContent.value.trim(),
-    })
-
-    // 数据库保存成功后立即更新顶部徽标
-    draftStore.increment()
-
-    ElMessage.success('会议已加入草稿箱')
-
-    if (draft?.id && hasPendingAudio()) {
-      await uploadRecordedAudio(draft.id, '草稿录音已保存')
-    }
-  } catch (error) {
-    console.error('保存草稿失败：', error)
-
-    ElMessage.error('加入草稿箱失败，请重试')
-  } finally {
-    draftSaving.value = false
-    resetPendingAudio()
-  }
-}
-
-/**
- * 校验文本后调用生成接口，
- * 并将请求状态和结果反馈到页面。
- */
-const handleGenerate = async () => {
-  if (isRecording.value) {
-    handleStopRecording()
-
-    await finalizeAudioRecording()
-  }
-
-  if (!meetingContent.value.trim()) {
-    ElMessage.warning('请输入会议内容')
-
-    return
-  }
-
-  loading.value = true
-
-  try {
-    const meeting = await generateMeeting({
-      content: meetingContent.value,
-    })
-
-    result.value = meeting
-
-    ElMessage.success('会议纪要生成成功')
-
-    // 边录边生成时同样把录音挂到这条记录上
-    if (meeting?.id && hasPendingAudio()) {
-      await uploadRecordedAudio(meeting.id, '会议录音已保存')
-    }
-  } catch (error) {
-    console.error(error)
-
-    ElMessage.error('会议纪要生成失败，请检查后端服务是否启动')
-  } finally {
-    loading.value = false
-    resetPendingAudio()
-  }
-}
-
-/**
- * 清空输入和当前结果，
- * 同时停止语音识别。
- */
-const handleClear = async () => {
-  if (isRecording.value) {
-    handleStopRecording()
-
-    // 丢掉这段录音，不让它跟着下一场会议一起上传
-    await finalizeAudioRecording()
-  }
-
-  resetPendingAudio()
-
-  clearTranscript()
-  interimTranscript.value = ''
-  result.value = null
-}
-
-/**
- * 把录音状态同步到全局，供其他页面的「后台录音中」提示使用。
- *
- * 必须放在 isRecording / isPaused / meetingDuration 就绪之后：
- * watchEffect 会立即执行一次，提前访问这些 ref 会触发 TDZ 报错，
- * 表现为整个页面白屏。
- */
-watchEffect(() => {
-  syncRecordingStatus({
-    recording: isRecording.value,
-    paused: isPaused.value,
-    seconds: meetingDuration.value,
-  })
+const starting = ref(false)
+let disposed = false
+const captureMode = ref<'microphone' | 'online'>('microphone')
+const isRecording = ref(false)
+const isPaused = ref(false)
+const speechUnavailable = ref(false)
+const localDrafts = ref<RecordingDraft[]>([])
+const result = ref<MeetingResult | null>(null)
+const { ready: recordingReady, checking: checkingRecording, message: recordingMessage, refresh: refreshRecordingReadiness } = useRecordingReadiness()
+const {
+  duration: meetingDuration, format: formatMeetingDuration, start: startMeetingTimer,
+  begin: beginMeetingClock, resume: resumeMeetingClock, freeze: freezeMeetingClock, reset: resetMeetingClock,
+} = useMeetingTimer()
+const recordingScope = () => ({ userId: authStore.user!.id, tenantId: sourceMeeting.value!.tenantId!, meetingId })
+const {
+  audioSupported, onlineSupported, isAudioRecording, audioLevel, meetingAudioLevel, captureError, storageWarning, savedLocally,
+  start: startAudioRecording, pause: pauseAudioRecording, resume: resumeAudioRecording,
+  finalize: finalizeAudioRecording, clearPending: clearPendingAudio, dispose: disposeAudioRecording,
+  hasPendingAudio, upload: uploadRecordedAudio, restore: restoreAudio, download: downloadAudio, checkpoint,
+} = useMediaRecorder({
+  scope: recordingScope, content: () => meetingContent.value, duration: () => meetingDuration.value,
+  onInterrupted: () => { void handleStopRecording(); ElMessage.warning('录音设备中断或已接近大小上限，请保存已录内容。') },
 })
-
-/**
- * 页面卸载时释放语音识别与麦克风资源。
- */
+const { content: meetingContent, append: appendTranscript, resetMinuteMark, clear: clearTranscript } =
+  useTranscriptComposer({ duration: meetingDuration, isAudioRecording })
+const {
+  interimTranscript, ensure: ensureSpeechRecognition, start: startRecognition,
+  pause: pauseRecognition, resume: resumeRecognition, stop: stopRecognition,
+  flush: flushInterimTranscript, dispose: disposeSpeechRecognition,
+} = useSpeechRecognition({
+  onFinalText: text => { if (isRecording.value && !isPaused.value) appendTranscript(text) },
+  onBlocked: () => {
+    speechUnavailable.value = true
+    stopRecognition()
+    ElMessage.info(recordingReady.value ? '实时文字不可用，录音仍在继续，结束后可整理。' : '实时文字不可用，录音仍在继续，结束后请保存录音。')
+  },
+})
+const handleStartRecording = async () => {
+  if (!canCapture.value || loading.value || draftSaving.value || starting.value || isRecording.value) return
+  if (sourceMeeting.value?.hasAudio) { ElMessage.info('本会议已有录音，可直接整理或上传补充文件'); return }
+  if (hasPendingAudio() || localDrafts.value.length) { ElMessage.warning('请先恢复或处理上次暂存录音'); return }
+  starting.value = true
+  try {
+    const started = await startAudioRecording(captureMode.value)
+    if (disposed) return
+    if (!started) {
+      ElMessage.error(audioSupported ? captureError.value || '无法开始录音，请检查麦克风权限或设备' : '当前浏览器不支持录音，可上传录音文件')
+      return
+    }
+    beginMeetingClock(); startMeetingTimer(); resetMinuteMark()
+    isRecording.value = true; isPaused.value = false; interimTranscript.value = ''
+    speechUnavailable.value = !ensureSpeechRecognition()
+    if (!speechUnavailable.value) {
+      try { startRecognition() } catch { speechUnavailable.value = true; stopRecognition() }
+    }
+    ElMessage.success(speechUnavailable.value ? '已开始录音，结束后可保存或整理' : '已开始录音，实时文字仅供参考')
+  } finally { starting.value = false }
+}
+const handlePauseRecording = () => {
+  if (!isRecording.value || isPaused.value) return
+  flushInterimTranscript(); pauseRecognition(); pauseAudioRecording(); freezeMeetingClock()
+  isPaused.value = true; checkpoint()
+}
+const handleResumeRecording = () => {
+  if (!isRecording.value || !isPaused.value) return
+  resumeAudioRecording(); resumeMeetingClock(); startMeetingTimer(); isPaused.value = false
+  if (!speechUnavailable.value) {
+    try { resumeRecognition() } catch { speechUnavailable.value = true; stopRecognition() }
+  }
+}
+const handleStopRecording = async () => {
+  if (isRecording.value) {
+    flushInterimTranscript(); stopRecognition(); freezeMeetingClock()
+    isRecording.value = false; isPaused.value = false
+  }
+  await finalizeAudioRecording()
+}
+const saveCurrent = async () => {
+  await handleStopRecording()
+  const hadAudio = hasPendingAudio()
+  const content = meetingContent.value.trim()
+  // Persist text before upload clears the recovery draft. Failed text saves keep both locally.
+  if (content) {
+    await saveMeetingContent(meetingId, content)
+    savedContent.value = content
+    if (meetingContent.value.trim() === content) meetingContent.value = content
+  }
+  await uploadRecordedAudio(meetingId)
+  if (hadAudio && sourceMeeting.value) sourceMeeting.value.hasAudio = true
+}
+const handleSaveDraft = async () => {
+  if (!canCapture.value || draftSaving.value || loading.value || starting.value) return
+  draftSaving.value = true
+  try { await saveCurrent(); ElMessage.success(sourceMeeting.value?.hasAudio ? '记录与录音已保存到当前会议' : '记录已保存到当前会议') }
+  catch (error) { ElMessage.error(errorText(error)) }
+  finally { draftSaving.value = false }
+}
+const handleGenerate = async (useText = false) => {
+  if (!canCapture.value || loading.value || draftSaving.value || starting.value) return
+  loading.value = true
+  try {
+    await saveCurrent()
+    if (sourceMeeting.value?.hasAudio && !useText) {
+      if (!recordingReady.value) { ElMessage.warning(recordingMessage.value); return }
+      await processMeetingRecording(meetingId)
+      ElMessage.success('已开始后台整理，完成后会收到通知，可离开此页。')
+    } else {
+      if (!meetingContent.value.trim()) { ElMessage.warning('请先录音或填写会议原文'); return }
+      const meeting = await generateMeeting({ meetingId, content: meetingContent.value.trim() })
+      sourceMeeting.value = meeting; result.value = meeting
+      savedContent.value = meetingContent.value
+      ElMessage.success('纪要草稿已生成，请核对')
+    }
+    loading.value = false
+    await router.push('/history/' + meetingId)
+  } catch (error) { ElMessage.error(errorText(error)) }
+  finally { loading.value = false }
+}
+const handleFinishMeeting = () => recordingReady.value ? handleGenerate() : handleSaveDraft()
+const handleClear = async () => {
+  if (!canCapture.value || loading.value || draftSaving.value || starting.value) return
+  if ((hasPendingAudio() || isRecording.value || meetingContent.value) && !window.confirm('清空本页文字和本机暂存录音？已上传的录音不受影响。')) return
+  draftSaving.value = true
+  try {
+    await handleStopRecording(); await clearPendingAudio(); clearTranscript()
+    interimTranscript.value = ''; result.value = null; resetMeetingClock()
+  } catch (error) { ElMessage.error(errorText(error)) }
+  finally { draftSaving.value = false }
+}
+const restoreDraft = async (draft: RecordingDraft) => {
+  if (hasPendingAudio() || isRecording.value) return
+  try {
+    await restoreAudio(draft); meetingDuration.value = draft.durationSec
+    // Keep newer server text. Both versions remain visible when they differ.
+    if (draft.content && draft.content !== meetingContent.value) meetingContent.value = [meetingContent.value, draft.content].filter(Boolean).join('\n\n')
+    localDrafts.value = localDrafts.value.filter(item => item.id !== draft.id)
+    ElMessage.success('已恢复暂存片段，可下载、保存或继续整理；请检查录音是否完整。')
+  } catch (error) { ElMessage.error(errorText(error)) }
+}
+const discardDraft = async (draft: RecordingDraft) => {
+  if (!window.confirm('删除这份本机暂存录音？')) return
+  try { await deleteRecordingDraft(draft.id); localDrafts.value = localDrafts.value.filter(item => item.id !== draft.id) }
+  catch (error) { ElMessage.error(errorText(error)) }
+}
+let checkpointTimer: number | undefined
+watch(meetingContent, () => {
+  clearTimeout(checkpointTimer)
+  checkpointTimer = window.setTimeout(checkpoint, 500)
+})
+watchEffect(() => syncRecordingStatus({ recording: isRecording.value, paused: isPaused.value, seconds: meetingDuration.value, path: '/history/' + meetingId + '/record' }))
+const hasUnsaved = () => isRecording.value || hasPendingAudio() || meetingContent.value !== savedContent.value
+const canLeave = () => {
+  if (loading.value || draftSaving.value || starting.value) { ElMessage.warning('正在保存或启动录音，请稍候'); return false }
+  if (isRecording.value) { ElMessage.warning('请先停止并保存录音'); return false }
+  return !hasUnsaved() || window.confirm('还有未保存内容，确定离开？已成功暂存的录音可回到这场会议恢复。')
+}
+onBeforeRouteLeave(canLeave)
+onBeforeRouteUpdate((to, from) => to.params.id === from.params.id || canLeave())
+useSpaceLeaveGuard(canLeave)
+const beforeUnload = (event: BeforeUnloadEvent) => {
+  if (hasUnsaved() || loading.value || draftSaving.value || starting.value) { event.preventDefault(); event.returnValue = '' }
+}
+onMounted(async () => {
+  window.addEventListener('beforeunload', beforeUnload)
+  try {
+    sourceMeeting.value = await getMeeting(meetingId)
+    meetingContent.value = sourceMeeting.value.content ?? ''; savedContent.value = meetingContent.value
+    if (!canCapture.value) { await router.replace('/history/' + meetingId); return }
+    try { localDrafts.value = await findRecordingDrafts(recordingScope()) }
+    catch { storageWarning.value = '本机暂存不可用，录音结束后请立即保存。' }
+  } catch (error) { ElMessage.error(errorText(error)); await router.replace('/history') }
+})
 onBeforeUnmount(() => {
+  disposed = true
+  clearTimeout(checkpointTimer)
+  window.removeEventListener('beforeunload', beforeUnload)
+  syncRecordingStatus({ recording: false, paused: false, seconds: 0, path: '' })
   disposeSpeechRecognition()
-
-  // 离开页面必须关掉麦克风，否则浏览器会一直显示录音中
-  releaseMicrophone()
-
-  resetMeetingClock()
+  freezeMeetingClock()
+  void disposeAudioRecording().finally(resetMeetingClock)
 })
 </script>
 
@@ -420,21 +214,28 @@ onBeforeUnmount(() => {
     <div class="page-inner">
       <header class="page-head">
         <div>
-          <h1>智能会议纪要</h1>
+          <h1>{{ sourceMeeting?.title || '会议记录' }}</h1>
 
           <p class="page-desc">
-            把会议原文写进纸里，或直接开始转写；散会后生成摘要、决策与待办
+            录音或粘贴原文，生成的纪要将保存在当前会议中。
           </p>
         </div>
 
         <div class="page-head-actions">
-          <el-button :disabled="loading" @click="handleClear">
+          <el-button @click="router.push(`/history/${meetingId}`)">返回会议</el-button>
+          <el-button :disabled="!canCapture || loading || draftSaving" @click="handleClear">
             清空
           </el-button>
         </div>
       </header>
 
-      <div class="record-grid">
+      <div v-for="draft in localDrafts" :key="draft.id" class="recovery-banner">
+        <span>发现本机暂存录音 · {{ new Date(draft.updatedAt).toLocaleString() }} · {{ formatMeetingDuration(draft.durationSec) }}</span>
+        <el-button :disabled="hasPendingAudio() || isRecording" @click="restoreDraft(draft)">恢复录音</el-button>
+        <el-button :disabled="loading || draftSaving" @click="discardDraft(draft)">删除暂存</el-button>
+      </div>
+      <el-alert v-if="storageWarning" :title="storageWarning" type="warning" :closable="false" show-icon />
+      <div v-if="canCapture" class="record-grid">
         <!-- 左：会议原文 -->
         <section class="sheet record-main">
           <div class="record-head">
@@ -445,7 +246,7 @@ onBeforeUnmount(() => {
             </span>
           </div>
 
-          <el-input v-model="meetingContent" class="record-input" type="textarea" :rows="15" resize="none" placeholder="请输入会议内容，例如：
+          <el-input v-model="meetingContent" :disabled="loading || draftSaving" class="record-input" type="textarea" :rows="15" resize="none" placeholder="请输入会议内容，例如：
 
 今天下午召开产品需求讨论会。
 
@@ -469,10 +270,11 @@ onBeforeUnmount(() => {
 
             <div class="record-buttons">
               <el-button :loading="draftSaving" :disabled="loading" @click="handleSaveDraft">
-                加入草稿箱
+                保存记录
               </el-button>
 
-              <el-button type="primary" :loading="loading" :disabled="draftSaving" @click="handleGenerate">
+              <el-button v-if="(sourceMeeting?.hasAudio || hasPendingAudio() || isRecording) && meetingContent.trim()" :disabled="loading || draftSaving" @click="handleGenerate(true)">按当前文字生成</el-button>
+              <el-button type="primary" :loading="loading" :disabled="draftSaving || (!recordingReady && (sourceMeeting?.hasAudio || hasPendingAudio() || isRecording))" @click="handleGenerate()">
                 生成会议纪要
               </el-button>
             </div>
@@ -488,14 +290,21 @@ onBeforeUnmount(() => {
             }" />
 
             <span class="state-text">
-              {{ !isRecording ? '未开始' : isPaused ? '已暂停' : '转写中' }}
+              {{ !isRecording ? (hasPendingAudio() ? '待保存' : '未录音') : isPaused ? '已暂停' : '录音中' }}
             </span>
 
             <span class="state-audio">
-              {{ isRecording ? (isAudioRecording ? '录音中' : audioBlocked ? '未录音' : '准备中') : '麦克风关闭' }}
+              {{ savedLocally ? '已在本机暂存' : '麦克风录音' }}
             </span>
           </div>
 
+          <el-radio-group v-model="captureMode" :disabled="isRecording || starting || hasPendingAudio()">
+            <el-radio value="microphone">现场会议</el-radio>
+            <el-radio value="online" :disabled="!onlineSupported">线上会议</el-radio>
+          </el-radio-group>
+          <p v-if="captureMode === 'online'" class="recorder-hint">选择会议所在标签页或支持音频共享的屏幕，并勾选共享音频。仅录制声音，不保存画面；结束共享会停止录音。</p>
+          <div v-if="isRecording && captureMode === 'online'" class="audio-meter"><span>会议声音</span><meter min="0" max="100" :value="meetingAudioLevel" aria-label="会议声音音量" /><small>对方讲话时应有变化</small></div>
+          <div v-if="isRecording" class="audio-meter"><span>麦克风音量</span><meter min="0" max="100" :value="audioLevel" aria-label="麦克风音量" /><small>请确认讲话时音量条有变化</small></div>
           <div class="recorder-clock num">
             {{ formatMeetingDuration(meetingDuration) }}
           </div>
@@ -505,34 +314,41 @@ onBeforeUnmount(() => {
               !isRecording
                 ? '点击开始后，请允许浏览器访问麦克风'
                 : isPaused
-                  ? '转写与计时都已暂停，点「继续转写」恢复'
-                  : '每分钟自动在原文插入一次时间标记'
+                  ? '录音与计时已暂停，点「继续录音」恢复'
+                  : speechUnavailable ? '正在录音，请在结束后保存或整理' : '正在录音，实时文字仅供参考'
             }}
           </p>
 
+          <div v-if="!recordingReady" class="recording-availability" role="status">
+            <p>{{ recordingMessage }}</p>
+            <el-button text :loading="checkingRecording" @click="refreshRecordingReadiness">重新检查</el-button>
+          </div>
+
           <div class="recorder-actions">
-            <el-button v-if="!isRecording" type="primary" size="large" @click="handleStartRecording">
-              开始会议
+            <el-button v-if="!isRecording" :loading="starting" :disabled="loading || draftSaving || sourceMeeting?.hasAudio || hasPendingAudio() || localDrafts.length > 0" type="primary" size="large" @click="handleStartRecording">
+              {{ sourceMeeting?.hasAudio ? '本会议已保存录音' : '开始录音' }}
             </el-button>
 
             <template v-else>
               <el-button v-if="!isPaused" size="large" class="act" @click="handlePauseRecording">
-                暂停转写
+                暂停录音
               </el-button>
 
               <el-button v-else type="primary" size="large" class="act" @click="handleResumeRecording">
-                继续转写
+                继续录音
               </el-button>
 
-              <el-button type="danger" size="large" class="act" :loading="loading" @click="handleFinishMeeting">
-                结束并生成纪要
+              <el-button type="danger" size="large" class="act" :loading="loading || draftSaving" @click="handleFinishMeeting">
+                {{ recordingReady ? '结束并整理' : '结束并保存' }}
               </el-button>
             </template>
           </div>
 
+          <el-button v-if="isRecording" :disabled="loading || draftSaving" @click="handleSaveDraft">停止并保存记录</el-button>
+          <el-button v-if="hasPendingAudio() && !isRecording" @click="downloadAudio">下载录音备份</el-button>
           <div class="recorder-foot">
-            <span>转写在本机浏览器完成</span>
-            <span>录音随纪要一起保存</span>
+            <span>{{ recordingReady ? '完整录音在会后转写' : '可先保存录音，稍后整理' }}</span>
+            <span>录音保存在当前会议</span>
           </div>
         </aside>
       </div>
@@ -556,7 +372,7 @@ onBeforeUnmount(() => {
         </p>
 
         <p class="blank-desc">
-          散会后十几秒出稿，请稍等
+          正在保存并提交整理任务，请稍候
         </p>
       </div>
 
@@ -574,6 +390,12 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.recording-availability { margin: 12px 0; padding: 12px; background: var(--paper); border: 1px solid var(--rule); border-radius: 8px; }
+.recording-availability p { margin: 0; color: var(--ink-3); font-size: 13px; line-height: 1.7; }
+.recovery-banner { display:flex; align-items:center; gap:12px; flex-wrap:wrap; padding:16px; margin-bottom:16px; background:var(--paper); border:1px solid var(--rule); border-radius:8px; }
+.audio-meter { display:grid; gap:6px; margin:16px 0; font-size:12px; color:var(--ink-3); }
+.audio-meter meter { width:100%; }
+
 /* ---------- 版面：左纸右台 ---------- */
 .record-grid {
   display: grid;
@@ -791,7 +613,7 @@ onBeforeUnmount(() => {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  /* 窄屏把转写台提到原文之前：开始会议是这一页的主操作 */
+  /* 窄屏把转写台提到原文之前：开始录音是这一页的主操作 */
   .recorder {
     position: static;
     order: -1;

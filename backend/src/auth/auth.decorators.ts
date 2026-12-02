@@ -14,6 +14,10 @@ import type {
 export const IS_PUBLIC_KEY = 'auth:isPublic';
 export const Public = () => SetMetadata(IS_PUBLIC_KEY, true);
 
+export const TENANT_CONTEXT_KEY = 'auth:tenantContext';
+/** Lists and creation endpoints require an explicit, validated request space. */
+export const RequireTenantContext = () => SetMetadata(TENANT_CONTEXT_KEY, true);
+
 /** 标记接口所需的权限（满足任意一个即可通过） */
 export const PERMISSIONS_KEY = 'auth:permissions';
 export const RequirePermissions = (...permissions: Permission[]) =>

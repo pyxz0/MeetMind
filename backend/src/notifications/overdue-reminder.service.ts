@@ -259,12 +259,15 @@ export class OverdueReminderService implements OnModuleInit, OnModuleDestroy {
     const delivered = new Set<number>();
     const failed = new Set<number>();
 
-    for (const [userId, rows] of byRecipient) {
+    for (const [userId, candidates] of byRecipient) {
       const user = userMap.get(userId);
 
       if (!user || !user.isActive) {
         continue;
       }
+      const allowed = await readableMeetingIds(this.prisma, userId, candidates.map((row) => row.meeting.id));
+      const rows = candidates.filter((row) => allowed.has(row.meeting.id));
+      if (!rows.length) continue;
 
       /**
        * 只配了群机器人、没配 SMTP：没有个人邮箱可发，但这条待办
@@ -368,11 +371,18 @@ export class OverdueReminderService implements OnModuleInit, OnModuleDestroy {
     if (!this.wecom.configured) {
       return;
     }
+    const tenantId = process.env.WECOM_TENANT_ID?.trim();
+    if (!tenantId) return;
+    const boundMeetings = await this.prisma.meeting.findMany({
+      where: { tenantId, tenant: { type: 'COMPANY', status: 'ACTIVE' }, id: { in: [...byRecipient.values()].flat().map((row) => row.meeting.id) } },
+      select: { id: true },
+    });
+    const allowed = new Set(boundMeetings.map((meeting) => meeting.id));
 
     const groups = [...byRecipient.entries()]
       .map(([userId, rows]) => ({
         userId,
-        rows: rows.filter((row) => delivered.has(row.id)),
+        rows: rows.filter((row) => delivered.has(row.id) && allowed.has(row.meeting.id)),
       }))
       .filter((group) => group.rows.length > 0)
 
@@ -414,3 +424,4 @@ export class OverdueReminderService implements OnModuleInit, OnModuleDestroy {
     )
   }
 }
+import { readableMeetingIds } from '../meetings/resource-scope';

@@ -1,4 +1,6 @@
-import { Controller, Get, Inject } from '@nestjs/common';
+import { Controller, Get, Inject, Param, ParseIntPipe, Post } from '@nestjs/common';
+import { CurrentUser, type AuthenticatedUser } from '../auth/auth.decorators';
+import { PlatformEventService } from './platform-event.service';
 import { PLATFORM_PROVIDER } from './platform-core.module';
 import type { MeetingPlatformProvider } from './platform-provider';
 
@@ -13,10 +15,17 @@ export class PlatformController {
   constructor(
     @Inject(PLATFORM_PROVIDER)
     private readonly platform: MeetingPlatformProvider,
+    private readonly events: PlatformEventService,
   ) {}
 
+  @Get('meetings/:id/sync')
+  meetingStatus(@Param('id', ParseIntPipe) id: number, @CurrentUser() user: AuthenticatedUser) { return this.events.status(id, user); }
+
+  @Post('meetings/:id/sync')
+  sync(@Param('id', ParseIntPipe) id: number, @CurrentUser() user: AuthenticatedUser) { return this.events.syncNow(id, user); }
+
   @Get('status')
-  status() {
+  status(@CurrentUser() user: AuthenticatedUser) {
     const labels: Record<string, string> = {
       tencent: '腾讯会议',
       mock: '腾讯会议（模拟）',
@@ -26,7 +35,7 @@ export class PlatformController {
       /** tencent / mock / off */
       name: this.platform.name,
       /** 能否真正建会；false 时前端不显示同步入口 */
-      enabled: this.platform.enabled,
+      enabled: this.platform.enabled && (this.platform.name !== 'tencent' || user.activeTenantId === process.env.TENCENT_MEETING_TENANT_ID?.trim()),
       label: labels[this.platform.name] ?? '',
     };
   }

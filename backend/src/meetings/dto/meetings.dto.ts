@@ -24,6 +24,13 @@ const COMPLETION_STATUS = [
   'CANCELLED',
 ] as const;
 
+export class SaveMeetingContentDto {
+  @IsString()
+  @MinLength(1)
+  @MaxLength(10000)
+  content!: string;
+}
+
 const TODO_STATUS = [
   'OPEN',
   'IN_PROGRESS',
@@ -87,6 +94,10 @@ export class CreateMeetingDto {
 
 /** 创建正式会议（预约） */
 export class CreateScheduledMeetingDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(10000)
+  agenda?: string;
   @IsOptional()
   @IsString()
   @MaxLength(200)
@@ -356,6 +367,10 @@ const toBoolean = ({ value }: { value: unknown }) =>
  * pageSize 上限 100，避免一次把整库拉出来。
  */
 export class ListMeetingsQueryDto {
+  @IsOptional()
+  @Transform(toBoolean)
+  @IsBoolean()
+  needsReview?: boolean;
   @IsOptional()
   @Type(() => Number)
   @IsInt()

@@ -1,9 +1,11 @@
+import { RequireTenantContext } from '../auth/auth.decorators';
 import { Body, Controller, Get, Post } from '@nestjs/common';
 import { InboxService } from './inbox.service';
 import { MarkInboxReadDto } from './dto/inbox.dto';
 import { CurrentUser, type AuthenticatedUser } from '../auth/auth.decorators';
 
 @Controller('inbox')
+  @RequireTenantContext()
 export class InboxController {
   constructor(private readonly inboxService: InboxService) {}
 

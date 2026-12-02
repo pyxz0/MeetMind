@@ -17,6 +17,8 @@ export interface MeetingSummarySource {
   summary: string | null;
   completionStatus: string;
   status: string;
+  minutesConfirmedAt?: Date | null;
+  doneTodoCount?: number;
   scheduledAt: Date | null;
   pinnedAt: Date | null;
   createdAt: Date;
@@ -53,6 +55,9 @@ export function mapMeetingSummary(
     title: meeting.title,
     summary: meeting.summary ?? '',
     completionStatus: meeting.completionStatus,
+    status: meeting.status,
+    minutesConfirmedAt: meeting.minutesConfirmedAt?.toISOString() ?? null,
+    doneTodoCount: meeting.doneTodoCount ?? 0,
     scheduledAt: meeting.scheduledAt?.toISOString() ?? null,
     pinnedAt: meeting.pinnedAt?.toISOString() ?? null,
     isDraft: meeting.status === 'FAILED' || meeting.status === 'DRAFT',

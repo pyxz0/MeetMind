@@ -38,7 +38,9 @@ describe('文件类型判定', () => {
     expect(isAllowedFile('a.MP4')).toBe(true);
     expect(isAllowedFile('notes.md')).toBe(true);
     expect(isAllowedFile('a.pdf')).toBe(false);
-    expect(isAllowedFile('a.docx')).toBe(false);
+    expect(isAllowedFile('a.docx')).toBe(true);
+    expect(isAllowedFile('a.srt')).toBe(true);
+    expect(isTextFile('a.VTT')).toBe(true);
   });
 
   it('文本类不走 ASR', () => {

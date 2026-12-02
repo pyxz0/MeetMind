@@ -47,7 +47,8 @@ const ROLE_RANK: Record<Role, number> = {
 }
 
 const canManage = (user: ManagedUser) =>
-  ROLE_RANK[currentUser.value?.role ?? 'USER'] > ROLE_RANK[user.role]
+  currentUser.value?.role === 'SUPER_ADMIN' && !isImpersonating.value &&
+  ROLE_RANK[currentUser.value.role] > ROLE_RANK[user.role]
 
 /**
  * 可授予的角色。
@@ -59,8 +60,7 @@ const canManage = (user: ManagedUser) =>
 const grantableRoles = computed<Role[]>(() => {
   const role = currentUser.value?.role ?? 'USER'
 
-  if (role === 'SUPER_ADMIN') return ['USER', 'ADMIN']
-  if (role === 'ADMIN') return ['USER', 'ADMIN']
+  if (role === 'SUPER_ADMIN' && !isImpersonating.value) return ['USER', 'ADMIN']
   return []
 })
 

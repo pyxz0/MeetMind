@@ -1,3 +1,4 @@
+import { RequireTenantContext } from '../auth/auth.decorators';
 import {
   Body,
   Controller,
@@ -13,10 +14,13 @@ import {
 } from '@nestjs/common';
 import { MeetingsService } from './meetings.service';
 import { TodosService } from './todos.service';
+import { MinutesReviewService } from './minutes-review.service';
+import { SaveMinutesDto, ConfirmMinutesDto } from './dto/minutes.dto';
 import { AiService } from '../ai/ai.service';
 import { AskMeetingDto } from '../ai/dto/ai.dto';
 import {
   CompletionStatusDto,
+  SaveMeetingContentDto,
   CreateDraftDto,
   CreateMeetingDto,
   CreateScheduledMeetingDto,
@@ -56,10 +60,12 @@ export class MeetingsController {
     private readonly todosService: TodosService,
     // 追问复用 AI 模块的模型客户端，但不把 AI 相关逻辑搬进会议服务
     private readonly aiService: AiService,
+    private readonly minutesReview: MinutesReviewService,
   ) {}
 
   /** 保存 AI 生成的纪要结构 */
   @Post()
+  @RequireTenantContext()
   @RequirePermissions(PERMISSIONS.MEETING_CREATE)
   create(@Body() dto: CreateMeetingDto, @CurrentUser() user: AuthenticatedUser) {
     return this.meetingsService.create(dto, user);
@@ -67,6 +73,7 @@ export class MeetingsController {
 
   /** 创建正式会议（预约开会时间） */
   @Post('scheduled')
+  @RequireTenantContext()
   @RequirePermissions(PERMISSIONS.MEETING_CREATE)
   createScheduled(
     @Body() dto: CreateScheduledMeetingDto,
@@ -75,8 +82,18 @@ export class MeetingsController {
     return this.meetingsService.createScheduled(dto, user);
   }
 
+  @Patch(':id/content')
+  saveContent(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: SaveMeetingContentDto,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.meetingsService.saveContent(id, dto.content, user);
+  }
+
   /** 手动将会议内容保存到草稿箱 */
   @Post('drafts')
+  @RequireTenantContext()
   @RequirePermissions(PERMISSIONS.MEETING_CREATE)
   createDraft(
     @Body() dto: CreateDraftDto,
@@ -215,6 +232,7 @@ export class MeetingsController {
    * 列表只返回摘要与计数，明细请调 GET /meetings/:id。
    */
   @Get()
+  @RequireTenantContext()
   findAll(
     @CurrentUser() user: AuthenticatedUser,
     @Query() query: ListMeetingsQueryDto,
@@ -224,23 +242,52 @@ export class MeetingsController {
 
   /** 获取草稿箱中的会议 */
   @Get('drafts')
+  @RequireTenantContext()
   findDrafts(@CurrentUser() user: AuthenticatedUser) {
     return this.meetingsService.findDrafts(user);
   }
 
   /** 获取会议统计数据 */
   @Get('stats')
+  @RequireTenantContext()
   getStats(@CurrentUser() user: AuthenticatedUser) {
     return this.meetingsService.getStats(user);
   }
 
   /** 按人汇总待办负载：谁手上堆了多少、谁老被打回、谁的交付等验收最久 */
   @Get('todo-workload')
+  @RequireTenantContext()
   getTodoWorkload(@CurrentUser() user: AuthenticatedUser) {
     return this.todosService.getTodoWorkload(user);
   }
 
   /** 通过整数 ID 查询单条会议；ParseIntPipe 会拦截非数字路径参数。 */
+  @Get('workbench')
+  @RequireTenantContext()
+  workbench(@CurrentUser() user: AuthenticatedUser) {
+    return this.minutesReview.workbench(user);
+  }
+
+  @Get(':id/minutes')
+  readMinutes(@Param('id', ParseIntPipe) id: number, @CurrentUser() user: AuthenticatedUser) {
+    return this.minutesReview.read(id, user);
+  }
+
+  @Patch(':id/minutes')
+  saveMinutes(@Param('id', ParseIntPipe) id: number, @Body() dto: SaveMinutesDto, @CurrentUser() user: AuthenticatedUser) {
+    return this.minutesReview.save(id, dto, user);
+  }
+
+  @Post(':id/minutes/confirm')
+  confirmMinutes(@Param('id', ParseIntPipe) id: number, @Body() dto: ConfirmMinutesDto, @CurrentUser() user: AuthenticatedUser) {
+    return this.minutesReview.confirm(id, dto, user);
+  }
+
+  @Get(':id/minutes/versions/:version')
+  minutesRevision(@Param('id', ParseIntPipe) id: number, @Param('version', ParseIntPipe) version: number, @CurrentUser() user: AuthenticatedUser) {
+    return this.minutesReview.revision(id, version, user);
+  }
+
   @Get(':id')
   findOne(
     @Param('id', ParseIntPipe) id: number,

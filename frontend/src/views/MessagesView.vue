@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
   listConversations,
@@ -13,9 +13,19 @@ import {
 import { listContacts, type Contact } from '../api/auth'
 import { authStore } from '../stores/auth'
 import { useMessageStore } from '../composables/messageStore'
+import { useVisiblePolling } from '../composables/visiblePolling'
+import { chatDraft } from '../composables/chatDrafts'
+import axios from 'axios'
 
 const route = useRoute()
+const router = useRouter()
+const props = defineProps<{ embedded?: boolean; active?: boolean }>()
 const messageStore = useMessageStore()
+const requestedConversationId = computed(() => {
+  const value = route.query.conversation
+  const id = typeof value === 'string' ? Number(value) : NaN
+  return Number.isSafeInteger(id) && id > 0 ? id : null
+})
 
 const currentUser = computed(() => authStore.user)
 
@@ -30,9 +40,15 @@ const messages = ref<MessageView[]>([])
 const messagesLoading = ref(false)
 
 /** 输入区 */
-const draft = ref('')
-const sending = ref(false)
-const pendingFile = ref<File | null>(null)
+const currentDraft = computed(() => chatDraft(currentUser.value?.id ?? 0, activeConversationId.value ?? 0))
+const draft = computed({ get: () => currentDraft.value.text, set: (value: string) => { currentDraft.value.text = value } })
+const pendingFile = computed({ get: () => currentDraft.value.file, set: (value: File | null) => { currentDraft.value.file = value } })
+const sendingIds = ref(new Set<number>())
+const sending = computed(() => sendingIds.value.has(activeConversationId.value ?? 0))
+let chatSequence = 0
+let listSequence = 0
+let disposed = false
+onBeforeUnmount(() => { disposed = true; chatSequence++; listSequence++ })
 
 /** 发起新会话弹窗 */
 const newChatVisible = ref(false)
@@ -43,87 +59,102 @@ const messagesEnd = ref<HTMLElement | null>(null)
 
 const scrollToBottom = async () => {
   await nextTick()
-  messagesEnd.value?.scrollIntoView({ behavior: 'auto' })
+  const body = messagesEnd.value?.parentElement
+  if (body) body.scrollTop = body.scrollHeight
 }
 
 /** 会话列表（已按后端排序） */
-const loadConversations = async () => {
-  loading.value = true
-
+const loadConversations = async (quiet = false) => {
+  const sequence = ++listSequence
+  if (!quiet) loading.value = true
   try {
-    conversations.value = await listConversations()
+    const rows = await listConversations()
+    if (disposed || sequence !== listSequence) return
+    conversations.value = rows
   } catch (error: any) {
-    const message = error?.response?.data?.message ?? '会话列表加载失败'
-    ElMessage.error(Array.isArray(message) ? message.join('；') : message)
+    if (!quiet && !axios.isCancel(error) && !disposed) ElMessage.error(error?.response?.data?.message ?? '会话列表加载失败')
   } finally {
-    loading.value = false
-  }
-}
-
-/** 打开某个会话：加载消息并推进已读 */
-const openChat = async (conversationId: number) => {
-  // 从「个人主页 → 发私信」进来时，新会话还不在列表里，先补齐再取对方信息
-  if (!conversations.value.some((c) => c.id === conversationId)) {
-    await loadConversations()
-  }
-
-  activeConversationId.value = conversationId
-  activePeer.value = conversations.value.find((c) => c.id === conversationId) ?? null
-  messages.value = []
-  messagesLoading.value = true
-
-  try {
-    messages.value = await listMessages(conversationId)
-    await scrollToBottom()
-
-    // 拉取即已读：刷新会话列表（清未读角标）与导航角标
-    await refreshUnread()
-  } catch (error: any) {
-    const message = error?.response?.data?.message ?? '消息加载失败'
-    ElMessage.error(Array.isArray(message) ? message.join('；') : message)
-  } finally {
-    messagesLoading.value = false
+    if (sequence === listSequence) loading.value = false
   }
 }
 
 const refreshUnread = async () => {
-  await loadConversations()
-  await messageStore.refresh()
+  await Promise.all([loadConversations(true), messageStore.refresh()])
 }
 
-/** 发送文字消息 */
-const handleSend = async () => {
-  const text = draft.value.trim()
-
-  if (!text && !pendingFile.value) {
-    ElMessage.warning('请输入消息内容')
-    return
-  }
-
-  if (!activeConversationId.value) return
-
-  sending.value = true
-
+/** Only the latest selected conversation may replace the visible messages. */
+const readChat = async (conversationId: number, quiet = false) => {
+  const sequence = ++chatSequence
+  if (!quiet) messagesLoading.value = true
+  const body = messagesEnd.value?.parentElement
+  const nearBottom = !body || body.scrollHeight - body.scrollTop - body.clientHeight < 80
   try {
-    const file = pendingFile.value ?? undefined
-    const kind = file ? (isImageFile(file) ? 'IMAGE' : 'FILE') : 'TEXT'
-
-    const sent = await sendMessage(activeConversationId.value, {
-      content: text || undefined,
-      kind,
-      file,
-    })
-
-    messages.value.push(sent)
-    draft.value = ''
-    pendingFile.value = null
-    await scrollToBottom()
+    const rows = await listMessages(conversationId)
+    if (disposed || sequence !== chatSequence || conversationId !== activeConversationId.value) return
+    messages.value = rows
+    if (!quiet || nearBottom) await scrollToBottom()
     await refreshUnread()
   } catch (error: any) {
-    const message = error?.response?.data?.message ?? '发送失败'
-    ElMessage.error(Array.isArray(message) ? message.join('；') : message)
+    if (!quiet && !axios.isCancel(error) && !disposed && sequence === chatSequence) ElMessage.error(error?.response?.data?.message ?? '消息加载失败')
   } finally {
-    sending.value = false
+    if (sequence === chatSequence) messagesLoading.value = false
+  }
+}
+
+const openChat = async (conversationId: number) => {
+  const sequence = ++chatSequence
+  activeConversationId.value = conversationId
+  messages.value = []
+  activePeer.value = conversations.value.find((c) => c.id === conversationId) ?? null
+  await router.replace({ path: '/inbox', query: { ...route.query, tab: 'messages', conversation: String(conversationId) } })
+  if (!activePeer.value) await loadConversations(true)
+  if (disposed || sequence !== chatSequence) return
+  activePeer.value = conversations.value.find((c) => c.id === conversationId) ?? null
+  await readChat(conversationId)
+}
+
+const refreshChat = async () => {
+  if (messagesLoading.value || sending.value) return
+  if (activeConversationId.value) await readChat(activeConversationId.value)
+  else await refreshUnread()
+}
+
+useVisiblePolling(async () => {
+  if (activeConversationId.value) await readChat(activeConversationId.value, true)
+  else await refreshUnread()
+}, 5000, () => props.active !== false && !messagesLoading.value && !sending.value && !newChatVisible.value)
+
+watch(() => props.active, (active) => { if (active) void refreshChat() })
+
+/** Capture the recipient and draft before awaiting; switching chats never redirects a send. */
+const handleSend = async () => {
+  const conversationId = activeConversationId.value
+  if (!conversationId || sendingIds.value.has(conversationId)) return
+  const buffer = currentDraft.value
+  const originalText = buffer.text
+  const text = originalText.trim()
+  const file = buffer.file ?? undefined
+  if (!text && !file) { ElMessage.warning('请输入消息内容'); return }
+  sendingIds.value.add(conversationId)
+  try {
+    const sent = await sendMessage(conversationId, {
+      content: text || undefined,
+      kind: file ? (isImageFile(file) ? 'IMAGE' : 'FILE') : 'TEXT',
+      file,
+    })
+    if (buffer.text === originalText) buffer.text = ''
+    if (buffer.file === (file ?? null)) buffer.file = null
+    if (!disposed && activeConversationId.value === conversationId) {
+      chatSequence++
+      messagesLoading.value = false
+      if (!messages.value.some((message) => message.id === sent.id)) messages.value.push(sent)
+      await scrollToBottom()
+    }
+    if (!disposed) await refreshUnread()
+  } catch (error: any) {
+    if (!axios.isCancel(error) && !disposed) ElMessage.error(error?.response?.data?.message ?? '发送失败，草稿已保留')
+  } finally {
+    sendingIds.value.delete(conversationId)
   }
 }
 
@@ -269,14 +300,11 @@ const imageSrc = (url: string) => {
   return `${base}${url}`
 }
 
-/** 从 URL 打开会话（支持 /messages/:id 直链） */
+/** 从通知中心的会话直链打开聊天。 */
 watch(
-  () => route.params.id,
-  async (id) => {
-    if (id) {
-      const conversationId = Number(id)
-
-      if (!conversations.value.length) await loadConversations()
+  requestedConversationId,
+  async (conversationId) => {
+    if (conversationId && conversationId !== activeConversationId.value) {
       await openChat(conversationId)
     }
   },
@@ -286,24 +314,26 @@ onMounted(async () => {
   await loadConversations()
   await messageStore.refresh()
 
-  if (route.params.id) {
-    await openChat(Number(route.params.id))
+  if (requestedConversationId.value) {
+    await openChat(requestedConversationId.value)
   }
 })
 </script>
 
 <template>
-  <div class="page messages-page">
+  <div class="messages-page" :class="embedded ? 'messages-embedded' : 'page'">
     <div class="page-inner">
-      <header class="page-head">
-        <div>
+      <header :class="embedded ? 'messages-toolbar' : 'page-head'">
+        <div v-if="!embedded">
           <h1>私信</h1>
           <p class="page-desc">一对一的站内聊天。文字、图片与文件都能发。</p>
         </div>
+        <p v-else class="messages-tip">一对一聊天，支持文字、图片和文件。</p>
 
-        <el-button type="primary" @click="openNewChat">
-          发起会话
-        </el-button>
+        <div class="messages-actions">
+          <el-button :loading="loading || messagesLoading" @click="refreshChat">刷新</el-button>
+          <el-button type="primary" @click="openNewChat">发起会话</el-button>
+        </div>
       </header>
 
       <div class="chat-shell sheet">
@@ -464,6 +494,12 @@ onMounted(async () => {
   flex-direction: column;
 }
 
+.messages-embedded .page-inner { max-width: none; width: 100%; margin: 0; }
+.messages-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin: 4px 0 16px; }
+.messages-tip { margin: 0; flex: 1; font-size: 13px; color: var(--ink-3); }
+.messages-actions { display: flex; flex-shrink: 0; margin-left: auto; }
+.messages-embedded .chat-shell { flex: none; height: 60vh; min-height: 400px; max-height: 640px; }
+
 .page-inner {
   display: flex;
   flex-direction: column;
@@ -473,7 +509,7 @@ onMounted(async () => {
 
 .chat-shell {
   display: grid;
-  grid-template-columns: 280px 1fr;
+  grid-template-columns: 280px minmax(0, 1fr);
   flex: 1;
   min-height: 0;
   overflow: hidden;
@@ -593,6 +629,7 @@ onMounted(async () => {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  min-width: 0;
 }
 
 .chat-head {
@@ -832,6 +869,14 @@ onMounted(async () => {
   .chat-shell {
     grid-template-columns: 1fr;
   }
+
+  .messages-embedded .chat-shell {
+    grid-template-rows: 140px minmax(0, 1fr);
+    min-height: 500px;
+  }
+
+  .messages-toolbar { align-items: flex-start; }
+  .messages-tip { flex-basis: 100%; }
 
   .chat-list {
     border-right: none;

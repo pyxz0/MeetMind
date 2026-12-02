@@ -18,6 +18,7 @@ import { visibleMeetingScope } from './meetings.scope';
 import { parseDeadlineAt } from './deadline';
 import { buildTodoNotices } from './todo-notices';
 import { resolveCompletionStatus } from './todo-completion';
+import { readableMeetingIds } from './resource-scope';
 
 /** 验收操作需要的最小提交视图 */
 interface SubmissionForReview {
@@ -560,6 +561,7 @@ export class TodosService {
     if (forceComplete) {
       await this.audit.record(user, {
         action: 'todo.complete_forced',
+        tenantId: access.tenantId,
         resourceType: 'meeting',
         resourceId: todo.meetingId,
         metadata: { todoId: id, reviewerId: todo.reviewerId },
@@ -996,7 +998,7 @@ export class TodosService {
   /** 验收通过：提交人不能验自己（提交时已自动通过），负责人可代验收并留审计 */
   async acceptSubmission(submissionId: number, user: AuthenticatedUser) {
     const submission = await this.loadSubmission(submissionId)
-    await this.assertCanReview(submission, user, 'accept')
+    const access = await this.assertCanReview(submission, user, 'accept')
 
     const [updated, completionStatus, uncheckedChecklist] = await this.prisma.$transaction(
       async (tx) => {
@@ -1056,6 +1058,7 @@ export class TodosService {
     if (submission.reviewerId !== user.id) {
       await this.audit.record(user, {
         action: 'todo.accept_forced',
+        tenantId: access.tenantId,
         resourceType: 'meeting',
         resourceId: submission.todo.meetingId,
         metadata: { todoId: submission.todoId, submissionId },
@@ -1624,6 +1627,7 @@ export class TodosService {
     if (submission.status !== 'PENDING') {
       throw new ConflictException('该提交已处理，请刷新后重试')
     }
+    return access
   }
 
   /** 写一条待办相关的收件箱消息；没有收件人就跳过 */
@@ -1634,7 +1638,10 @@ export class TodosService {
     kind: string,
     content: string,
   ) {
-    const targets = [...new Set(userIds)].filter((id) => Number.isFinite(id))
+    const targets: number[] = []
+    for (const id of new Set(userIds)) {
+      if (Number.isFinite(id) && (await readableMeetingIds(tx, id, [meetingId])).has(meetingId)) targets.push(id)
+    }
 
     if (!targets.length) return
 

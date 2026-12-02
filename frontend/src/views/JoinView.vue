@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { acceptInvite, inspectInvite, type InviteInfo } from '../api/tenants'
 import { fetchMe } from '../api/auth'
+import { selectRequestTenant } from '../api/request-context'
 import { authStore, type TenantRole } from '../stores/auth'
 
 /**
@@ -60,6 +61,7 @@ const join = async () => {
 
   try {
     const result = await acceptInvite(token.value)
+    selectRequestTenant(authStore.user!.id, result.tenantId)
 
     /** 当前空间已被后端切到该企业，前端要重新拉一次权限位 */
     const me = await fetchMe()

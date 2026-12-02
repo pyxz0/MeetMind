@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { PrismaModule } from '../common/prisma.module';
-import { MeetingsModule } from '../meetings/meetings.module';
+import { AsrModule } from '../asr/asr.module';
+import { PlatformSyncService } from './platform-sync.service';
 import { PlatformCoreModule } from './platform-core.module';
 import { PlatformEventService } from './platform-event.service';
 import { PlatformWebhookController } from './platform-webhook.controller';
@@ -15,9 +16,9 @@ import { PlatformController } from './platform.controller';
  * 两者不会互相 import，避免 Nest 的循环依赖报错。
  */
 @Module({
-  imports: [PrismaModule, PlatformCoreModule, MeetingsModule],
+  imports: [PrismaModule, PlatformCoreModule, AsrModule],
   controllers: [PlatformWebhookController, PlatformController],
-  providers: [PlatformEventService],
+  providers: [PlatformEventService, PlatformSyncService],
   exports: [PlatformEventService],
 })
 export class PlatformModule {}

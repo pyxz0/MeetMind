@@ -1,4 +1,5 @@
 import { computed, reactive } from 'vue'
+import { clearRequestContext, selectRequestTenant } from '../api/request-context'
 
 /** 与后端保持一致的权限字符串 */
 export type Permission =
@@ -118,9 +119,7 @@ export const authStore = {
   restore() {
     const token = localStorage.getItem(TOKEN_KEY)
 
-    if (token) {
-      state.token = token
-    }
+    state.token = token
 
     // 恢复代登状态：刷新页面后仍能显示身份提示条并返回原账号
     const raw = sessionStorage.getItem(IMPERSONATION_KEY)
@@ -141,12 +140,15 @@ export const authStore = {
   },
 
   setSession(token: string, user: CurrentUser) {
+    if (state.user?.id !== user.id) clearRequestContext()
     state.token = token
     state.user = user
     localStorage.setItem(TOKEN_KEY, token)
+    selectRequestTenant(user.id, user.activeTenantId)
   },
 
   setUser(user: CurrentUser) {
+    selectRequestTenant(user.id, user.activeTenantId)
     state.user = user
   },
 
@@ -194,6 +196,7 @@ export const authStore = {
 
   /** 退出登录：清空内存与本地存储 */
   clear() {
+    clearRequestContext()
     state.token = null
     state.user = null
     state.impersonation = null

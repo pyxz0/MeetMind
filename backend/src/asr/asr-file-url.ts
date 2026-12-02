@@ -4,8 +4,7 @@ import { extname } from 'node:path';
 /**
  * 允许上传的扩展名。
  *
- * 音频/视频交给 ASR；txt/md 直接当原文，不花转写费用。
- * 不支持 docx/pdf：解析它们要再加一层依赖，且会议录音才是主场景。
+ * 音频/视频交给 ASR；文本、字幕及 DOCX 正文直接导入，不重复转写。
  *
  * 视频格式是给「腾讯会议本地录制」和「系统录屏」准备的：
  * 云录制要商业版，多数人手上就是一个 mp4/mov 文件。
@@ -25,7 +24,7 @@ export const AUDIO_EXTENSIONS = [
   '.m4v',
 ] as const;
 
-export const TEXT_EXTENSIONS = ['.txt', '.md'] as const;
+export const TEXT_EXTENSIONS = ['.txt', '.md', '.docx', '.srt', '.vtt'] as const;
 
 export const ALLOWED_EXTENSIONS = [
   ...AUDIO_EXTENSIONS,
@@ -55,12 +54,12 @@ export const mimeOf = (filename: string): string => {
       return 'audio/mpeg';
     case '.wav':
       return 'audio/wav';
+    case '.flac':
+      return 'audio/flac';
     case '.m4a':
       return 'audio/mp4';
     case '.aac':
       return 'audio/aac';
-    case '.flac':
-      return 'audio/flac';
     case '.ogg':
       return 'audio/ogg';
     case '.amr':

@@ -320,6 +320,7 @@ export class UsersService {
       role?: string;
     },
   ) {
+    if (operator.role !== 'SUPER_ADMIN' || operator.impersonatedBy) throw new ForbiddenException('全局账号管理仅限平台超级管理员');
     const role = (input.role ?? 'USER').toUpperCase() as AppRole;
 
     if (!ROLE_RANK[role]) {
@@ -418,6 +419,7 @@ export class UsersService {
     });
 
     await this.audit.record(operator, {
+      tenantId: null,
       action: 'user.create',
       resourceType: 'user',
       resourceId: user.id,
@@ -439,6 +441,7 @@ export class UsersService {
       password?: string;
     },
   ) {
+    if (operator.role !== 'SUPER_ADMIN' || operator.impersonatedBy) throw new ForbiddenException('全局账号管理仅限平台超级管理员');
     const target = await this.prisma.user.findUnique({
       where: { id: targetId },
       select: publicUserSelect,
@@ -589,6 +592,7 @@ export class UsersService {
     });
 
     await this.audit.record(operator, {
+      tenantId: null,
       action: 'user.update',
       resourceType: 'user',
       resourceId: updated.id,
@@ -651,6 +655,7 @@ export class UsersService {
     );
 
     await this.audit.record(operator, {
+      tenantId: null,
       action: 'user.impersonate',
       resourceType: 'user',
       resourceId: target.id,
@@ -669,6 +674,7 @@ export class UsersService {
 
   /** 删除用户；其拥有的会议会因外键级联一并删除 */
   async remove(operator: AuthenticatedUser, targetId: number) {
+    if (operator.role !== 'SUPER_ADMIN' || operator.impersonatedBy) throw new ForbiddenException('全局账号管理仅限平台超级管理员');
     if (targetId === operator.id) {
       throw new BadRequestException('不能删除自己的账号');
     }
@@ -724,6 +730,7 @@ export class UsersService {
     await this.prisma.user.delete({ where: { id: targetId } });
 
     await this.audit.record(operator, {
+      tenantId: null,
       action: 'user.delete',
       resourceType: 'user',
       resourceId: targetId,
@@ -749,6 +756,7 @@ export class UsersService {
    * 明文令牌只在这里返回一次（库里存 SHA-256），过期或用过即失效。
    */
   async issuePasswordReset(operator: AuthenticatedUser, targetId: number) {
+    if (operator.role !== 'SUPER_ADMIN' || operator.impersonatedBy) throw new ForbiddenException('全局账号管理仅限平台超级管理员');
     const target = await this.prisma.user.findUnique({
       where: { id: targetId },
       select: { id: true, name: true, phone: true, role: true },
@@ -783,6 +791,7 @@ export class UsersService {
     });
 
     await this.audit.record(operator, {
+      tenantId: null,
       action: 'user.password_reset_issue',
       resourceType: 'user',
       resourceId: target.id,

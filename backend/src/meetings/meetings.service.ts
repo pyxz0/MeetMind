@@ -1,5 +1,6 @@
 import {
   Injectable,
+  ConflictException,
   NotFoundException,
   BadRequestException,
   Inject,
@@ -29,7 +30,6 @@ import { AuditService } from '../audit/audit.service';
 import { PLATFORM_PROVIDER } from '../platforms/platform-core.module';
 import type { MeetingPlatformProvider } from '../platforms/platform-provider';
 import type { AuthenticatedUser } from '../auth/auth.decorators';
-import { PERMISSIONS, hasPermission } from '../auth/permissions';
 import {
   assertCanManageMembers,
   assertCanOwn,
@@ -43,14 +43,8 @@ import {
 } from './meetings.access';
 import { assertInvitable, resolveMeetingSpace } from './meetings.invite';
 
-/**
- * 是否具备「编辑本租户任意会议」的权限。
- *
- * 多租户后不能再只看 users.role —— ADMIN 已废弃，这个能力来自
- * membership.role（OWNER / ADMIN）。所以传整个 user 而不是 role。
- */
-const roleHasUpdateAll = (user: AuthenticatedUser) =>
-  hasPermission(user, PERMISSIONS.MEETING_UPDATE_ALL);
+const resourceRole = (user: AuthenticatedUser, tenantId: string) =>
+  user.memberships.find((membership) => membership.tenantId === tenantId)?.role ?? null;
 
 /** 前端保存纪要时允许提交的字段；标题、决策和待办均可省略。 */
 export interface CreateMeetingInput {
@@ -187,6 +181,7 @@ const USER_BRIEF_SELECT = { id: true, name: true, phone: true } as const;
 
 /** 列表查询参数 */
 export interface MeetingListQuery {
+  needsReview?: boolean;
   page?: number;
   pageSize?: number;
   keyword?: string;
@@ -315,7 +310,7 @@ export class MeetingsService {
       'owner',
       user,
       computeMeetingCapabilities({
-        user,
+        resourceTenantRole: resourceRole(user, finalMeeting.tenantId),
         access: 'owner',
         audioOpen: finalMeeting.audioOpen,
       }),
@@ -329,8 +324,27 @@ export class MeetingsService {
    * 参会人员会在收件箱收到提醒。
    * 会议原文此时为空，开会后再补充或直接生成纪要。
    */
+  async saveContent(id: number, content: string, user: AuthenticatedUser) {
+    await assertCanWrite(this.prisma, user, id);
+    if (!content.trim()) throw new BadRequestException('会议原文不能为空');
+    const saved = await this.prisma.meeting.updateMany({
+      where: {
+        id,
+        minutesVersion: 0,
+        status: { not: 'PROCESSING' },
+        OR: [{ summary: null }, { summary: '' }],
+        decisions: { none: {} },
+        todos: { none: {} },
+      },
+      data: { content: content.trim() },
+    });
+    if (!saved.count) throw new ConflictException('会议正在生成或已有纪要、行动项，无法覆盖原文');
+    return { saved: true };
+  }
+
   async createScheduled(
     input: {
+      agenda?: string;
       title?: string;
       scheduledAt: string;
       /** 保存到哪个空间；不传 = 当前空间 */
@@ -405,7 +419,9 @@ export class MeetingsService {
     let platformSyncError: string | undefined;
 
     if (input.platform === 'tencent') {
-      if (!this.platform.enabled) {
+      if (this.platform.name === 'tencent' && space.tenantId !== process.env.TENCENT_MEETING_TENANT_ID?.trim()) {
+        platformSyncError = '当前空间尚未绑定腾讯会议应用，会议已保存在 MeetMind';
+      } else if (!this.platform.enabled) {
         platformSyncError =
           '腾讯会议尚未配置，这场会只记在 MeetMind，没有入会链接';
       } else {
@@ -435,11 +451,13 @@ export class MeetingsService {
       data: {
         title,
         content: '',
+        agenda: input.agenda?.trim() ?? '',
         summary: null,
         status: 'READY',
         ownerId: user.id,
         tenantId: space.tenantId,
         scheduledAt: when,
+        completionStatus: when.getTime() <= Date.now() ? 'IN_PROGRESS' : 'NOT_STARTED',
         leaders: { create: finalLeaderIds.map((userId) => ({ userId })) },
         members: { create: memberIds.map((userId) => ({ userId })) },
         ...(external
@@ -465,7 +483,7 @@ export class MeetingsService {
       'owner',
       user,
       computeMeetingCapabilities({
-        user,
+        resourceTenantRole: resourceRole(user, meeting.tenantId),
         access: 'owner',
         audioOpen: meeting.audioOpen,
       }),
@@ -833,7 +851,7 @@ export class MeetingsService {
       'owner',
       user,
       computeMeetingCapabilities({
-        user,
+        resourceTenantRole: resourceRole(user, draft.tenantId),
         access: 'owner',
         audioOpen: draft.audioOpen,
       }),
@@ -1215,6 +1233,14 @@ export class MeetingsService {
       conditions.push({ pinnedAt: { not: null } });
     }
 
+    if (query.needsReview) {
+      conditions.push({ status: 'READY', summary: { not: '' }, minutesConfirmedAt: null, completionStatus: { not: 'CANCELLED' } });
+      if (!hasTenantWideMeetingAccess(user)) conditions.push({ OR: [
+        { ownerId: user.id }, { leaders: { some: { userId: user.id } } },
+        { shares: { some: { userId: user.id, permission: 'EDIT' } } },
+      ] });
+    }
+
     /**
      * 关键词检索覆盖「标题 + 摘要 + 原文 + 决策 + 待办」。
      *
@@ -1282,11 +1308,13 @@ export class MeetingsService {
           summary: true,
           completionStatus: true,
           status: true,
+          minutesConfirmedAt: true,
           scheduledAt: true,
           pinnedAt: true,
           createdAt: true,
           ownerId: true,
           audioOpen: true,
+          tenantId: true,
           /*
            * 列表要显示会议号和「入会」按钮。
            * 不加这两行，mapper 拿到 undefined 一律输出 null，
@@ -1315,6 +1343,10 @@ export class MeetingsService {
      * 只查当前页这十几条：主查询刻意不碰正文（`content` 动辄几十 KB），
      * 但只把结果缩小、不说明「为什么匹配」，用户还得自己翻一遍才知道对不对。
      */
+    const doneCounts = rows.length ? await this.prisma.todo.groupBy({
+      by: ['meetingId'], where: { meetingId: { in: rows.map((row) => row.id) }, status: 'COMPLETED' }, _count: { _all: true },
+    }) : [];
+    const doneByMeeting = new Map(doneCounts.map((row) => [row.meetingId, row._count._all]));
     const hitsByMeeting = keyword
       ? await this.loadSearchHits(
           rows.map((row) => row.id),
@@ -1326,7 +1358,7 @@ export class MeetingsService {
       items: rows.map((row) => {
         const access = this.resolveAccessFromRow(row, user);
         const capabilities = computeMeetingCapabilities({
-          user,
+          resourceTenantRole: resourceRole(user, row.tenantId),
           access,
           audioOpen: row.audioOpen,
         });
@@ -1340,7 +1372,7 @@ export class MeetingsService {
 
         return {
           ...mapMeetingSummary(
-            { ...row, completionStatus },
+            { ...row, completionStatus, doneTodoCount: doneByMeeting.get(row.id) ?? 0 },
             access,
             capabilities,
           ),
@@ -1414,6 +1446,7 @@ export class MeetingsService {
   private resolveAccessFromRow(
     row: {
       ownerId: number;
+      tenantId: string;
       leaders?: Array<{ user: { id: number } }>;
       members?: Array<{ user: { id: number } }>;
       shares?: Array<{ permission: 'READ' | 'EDIT' }>;
@@ -1422,11 +1455,10 @@ export class MeetingsService {
   ): MeetingAccess {
     if (row.ownerId === user.id) return 'owner';
     if (row.leaders?.some((l) => l.user.id === user.id)) return 'leader';
+    const role = resourceRole(user, row.tenantId);
+    if (role === 'OWNER' || role === 'ADMIN') return 'edit';
     if (row.members?.some((m) => m.user.id === user.id)) return 'member';
     if (row.shares?.some((s) => s.permission === 'EDIT')) return 'edit';
-    if (hasTenantWideMeetingAccess(user)) {
-      return roleHasUpdateAll(user) ? 'edit' : 'read';
-    }
 
     return 'read';
   }
@@ -1599,7 +1631,7 @@ export class MeetingsService {
    * 「被共享者」与成员不能删别人的会议。
    */
   async remove(id: number, user: AuthenticatedUser) {
-    await assertCanOwn(this.prisma, user, id);
+    const access = await assertCanOwn(this.prisma, user, id);
 
     // 录音是磁盘文件，不参与外键级联，必须在删除记录前单独清理。
     await this.audioService.removeAudioByMeetingId(id);
@@ -1611,6 +1643,7 @@ export class MeetingsService {
 
     await this.audit.record(user, {
       action: 'meeting.delete',
+      tenantId: access.tenantId,
       resourceType: 'meeting',
       resourceId: id,
     });
@@ -1731,26 +1764,10 @@ export class MeetingsService {
     user: AuthenticatedUser,
   ) {
     return meetings.map((meeting) => {
-      let access: MeetingAccess;
-
-      if (meeting.ownerId === user.id) {
-        access = 'owner';
-      } else if (meeting.leaders?.some((l) => l.user.id === user.id)) {
-        access = 'leader';
-      } else if (meeting.members?.some((m) => m.user.id === user.id)) {
-        access = 'member';
-      } else if (meeting.shares?.some((s) => s.permission === 'EDIT')) {
-        // 共享明确给了编辑权
-        access = 'edit';
-      } else if (hasTenantWideMeetingAccess(user)) {
-        // 管理员及以上，无显式共享时仍可按全局权限编辑
-        access = roleHasUpdateAll(user) ? 'edit' : 'read';
-      } else {
-        access = 'read';
-      }
+      const access = this.resolveAccessFromRow(meeting, user);
 
       const capabilities = computeMeetingCapabilities({
-        user,
+        resourceTenantRole: resourceRole(user, meeting.tenantId),
         access,
         audioOpen: meeting.audioOpen,
       });
@@ -1770,9 +1787,15 @@ export class MeetingsService {
 
     return {
       id: meeting.id,
+      tenantId: meeting.tenantId,
       title: meeting.title,
+      agenda: meeting.agenda,
       content: meeting.content,
       summary: meeting.summary ?? '',
+      status: meeting.status,
+      minutesVersion: meeting.minutesVersion,
+      minutesConfirmedAt: meeting.minutesConfirmedAt?.toISOString() ?? null,
+      doneTodoCount: meeting.todos.filter((todo) => todo.status === 'COMPLETED').length,
       completionStatus: meeting.completionStatus,
       /**
        * 录音地址。未开放且当前用户无权听时返回 null，
@@ -1892,12 +1915,24 @@ export class MeetingsService {
           canReview:
             todo.status === 'SUBMITTED' &&
             latest?.status === 'PENDING' &&
-            (todo.reviewerId === user.id || isLeaderLike),
+            latest.submitterId !== user.id &&
+            (latest.reviewerId === user.id || isLeaderLike),
           /** 撤回：只有提交人本人，负责人也不行 */
           canWithdraw:
             todo.status === 'SUBMITTED' &&
             latest?.status === 'PENDING' &&
             latest.submitterId === user.id,
+          canNudgeAssignee:
+            unfinished &&
+            todo.assigneeUserId !== null &&
+            todo.assigneeUserId !== user.id &&
+            (todo.reviewerId === user.id || isMeetingLeader || user.role === 'SUPER_ADMIN'),
+          canNudgeReviewer:
+            todo.status === 'SUBMITTED' &&
+            (isAssignee || isMeetingLeader || user.role === 'SUPER_ADMIN') &&
+            (todo.reviewerId !== null
+              ? todo.reviewerId !== user.id
+              : leaderIds.some((id) => id !== user.id)),
         }
       }),
       created_at: meeting.createdAt.toISOString(),

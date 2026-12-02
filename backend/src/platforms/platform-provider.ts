@@ -33,6 +33,9 @@ export interface PlatformRecording {
   size: number;
   durationSec?: number;
   startAt?: Date;
+  format?: string;
+  transcriptUrl?: string;
+  transcriptFormat?: string;
 }
 
 export interface CreatePlatformMeetingInput {
@@ -70,5 +73,7 @@ export interface MeetingPlatformProvider {
   cancelMeeting(externalId: string): Promise<void>;
 
   /** 没有录制时返回空数组 */
-  listRecordings(externalId: string): Promise<PlatformRecording[]>;
+  listRecordings(externalId: string, startAt?: Date): Promise<PlatformRecording[]>;
+  /** Resolve short-lived download URLs immediately before each import. */
+  getRecording?(externalId: string, recording: PlatformRecording): Promise<PlatformRecording>;
 }

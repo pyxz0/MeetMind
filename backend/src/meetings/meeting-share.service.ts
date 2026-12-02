@@ -7,7 +7,8 @@ import {
 import { PrismaService } from '../common/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import type { AuthenticatedUser } from '../auth/auth.decorators';
-import { assertCanOwn, hasTenantWideMeetingAccess } from './meetings.access';
+import { assertCanOwn, assertCanRead } from './meetings.access';
+import { assertInvitable } from './meetings.invite';
 
 export type SharePermissionInput = 'READ' | 'EDIT';
 
@@ -60,7 +61,7 @@ export class MeetingShareService {
     permission: SharePermissionInput,
     user: AuthenticatedUser,
   ) {
-    await assertCanOwn(this.prisma, user, meetingId);
+    const access = await assertCanOwn(this.prisma, user, meetingId);
 
     if (permission !== 'READ' && permission !== 'EDIT') {
       throw new BadRequestException('共享权限只能是 READ 或 EDIT');
@@ -78,6 +79,7 @@ export class MeetingShareService {
     if (!target.isActive) {
       throw new BadRequestException('该用户已被停用，无法共享');
     }
+    await assertInvitable(this.prisma, user, access, [targetUserId]);
 
     // 共享给自己没有意义，且会让「拥有者」与「被共享者」身份重叠
     if (target.id === user.id) {
@@ -114,6 +116,7 @@ export class MeetingShareService {
 
     await this.audit.record(user, {
       action: 'meeting.share',
+      tenantId: access.tenantId,
       resourceType: 'meeting',
       resourceId: meetingId,
       metadata: { targetUserId, permission },
@@ -141,14 +144,13 @@ export class MeetingShareService {
     user: AuthenticatedUser,
   ) {
     const isSelf = targetUserId === user.id;
-    const isPrivileged = hasTenantWideMeetingAccess(user);
-
-    if (!isSelf && !isPrivileged) {
+    const access = await assertCanRead(this.prisma, user, meetingId);
+    if (!isSelf) {
       // 非本人操作时要求是会议归属者
       await assertCanOwn(this.prisma, user, meetingId);
     }
 
-    if (isSelf && !isPrivileged) {
+    if (isSelf) {
       // 主动退出共享时至少要能访问到这场会议
       const own = await this.prisma.meeting.findFirst({
         where: { id: meetingId, ownerId: user.id },
@@ -173,6 +175,7 @@ export class MeetingShareService {
 
     await this.audit.record(user, {
       action: 'meeting.share_revoke',
+      tenantId: access.tenantId,
       resourceType: 'meeting',
       resourceId: meetingId,
       metadata: { targetUserId },

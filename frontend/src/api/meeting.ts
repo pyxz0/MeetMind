@@ -2,6 +2,7 @@ import api from './http'
 
 export interface GenerateMeetingRequest {
   content: string
+  meetingId?: number
   /** 会议归属的空间；不传 = 当前空间 */
   tenantId?: string
 }
@@ -52,6 +53,9 @@ export interface TodoItem {
   canReview?: boolean
   /** 我能否撤回提交 */
   canWithdraw?: boolean
+  /** 催办能力由后端按会议身份、指派关系和状态计算。 */
+  canNudgeAssignee?: boolean
+  canNudgeReviewer?: boolean
 }
 
 export interface ChecklistItem {
@@ -64,6 +68,11 @@ export interface ChecklistItem {
 }
 
 export interface MeetingResult {
+  agenda?: string
+  tenantId?: string
+  minutesVersion?: number
+  minutesConfirmedAt?: string | null
+  doneTodoCount?: number
   id?: number
   title?: string
   content?: string
@@ -87,7 +96,7 @@ export interface MeetingResult {
   audioUrl?: string | null
   /** 录音时长（秒），与转写计时一致。 */
   audioDurationSec?: number | null
-  /** 正式会议的开会时间；为空表示临时会议 */
+  /** 开会时间；历史记录可能为空 */
   scheduledAt?: string | null
   /** 录音是否对非负责人开放 */
   audioOpen?: boolean
@@ -112,7 +121,7 @@ export interface MeetingResult {
   canRead?: boolean
   /** 改标题 / 改完成状态 / 重新生成 */
   canEdit?: boolean
-  /** 勾选与增删改待办 */
+  /** 勾选验收要点；增删改待办内容使用 canEdit。 */
   canEditTodos?: boolean
   /** 指定负责人与增删成员 */
   canManageMembers?: boolean
@@ -215,7 +224,9 @@ const appendToken = (url: string) => {
 const normalizeMeeting = (data: any): MeetingRecord => {
   return {
     id: data.id,
+    tenantId: data.tenantId,
     title: data.title,
+    agenda: data.agenda ?? '',
     content: data.content,
     summary: data.summary || '',
     decisions: Array.isArray(data.decisions)
@@ -225,6 +236,9 @@ const normalizeMeeting = (data: any): MeetingRecord => {
       ? data.todos
       : [],
     completionStatus: data.completionStatus,
+    status: data.status,
+    minutesConfirmedAt: data.minutesConfirmedAt ?? null,
+    doneTodoCount: data.doneTodoCount ?? (Array.isArray(data.todos) ? data.todos.filter((todo: TodoItem) => todo.status === 'COMPLETED').length : 0),
     isDraft: data.isDraft ?? false,
     audioUrl: data.audioUrl ?? null,
     audioDurationSec: data.audioDurationSec ?? null,
@@ -265,6 +279,10 @@ const normalizeMeeting = (data: any): MeetingRecord => {
  * 后端已改为异步任务：这里先启动任务，再轮询状态，
  * 成功后返回会议详情。对外签名保持不变，调用方无需感知异步。
  */
+export const saveMeetingContent = async (id: number, content: string) => {
+  await api.patch(`/meetings/${id}/content`, { content })
+}
+
 export const generateMeeting = async (
   data: GenerateMeetingRequest
 ): Promise<MeetingResult> => {
@@ -314,6 +332,7 @@ export interface MeetingPage {
 }
 
 export interface MeetingQuery {
+  needsReview?: boolean
   page?: number
   pageSize?: number
   keyword?: string
@@ -909,9 +928,10 @@ export const uploadMeetingAudio = async (
 /**
  * 创建正式会议。
  *
- * 传 scheduledAt 表示预约会议；未传该字段的会议走即时创建流程（临时会议）。
+ * scheduledAt 为当前时间表示现在开始，为未来时间表示预约。
  */
 export const createScheduledMeeting = async (data: {
+  agenda?: string
   title?: string
   scheduledAt: string
   /** 会议归属的空间；不传 = 当前空间 */

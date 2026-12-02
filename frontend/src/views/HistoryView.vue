@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import { minutesStatusLabel } from '../utils/meetingStatus'
 import { computed, onMounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Search, ArrowDown } from '@element-plus/icons-vue'
 
@@ -16,6 +17,9 @@ import {
 import { formatJoinCode, openMeeting } from '../utils/join'
 
 const router = useRouter()
+const route = useRoute()
+const needsReview = computed(() => route.query.review === 'pending')
+watch(needsReview, () => { void loadMeetings(true) })
 
 const meetings = ref<MeetingRecord[]>([])
 const loading = ref(false)
@@ -178,6 +182,7 @@ const loadingMore = ref(false)
 
 /** 组装服务端查询参数：筛选与排序都交给后端，避免只过滤当前页 */
 const buildQuery = (page: number) => ({
+  needsReview: needsReview.value || undefined,
   page,
   pageSize: PAGE_SIZE,
   keyword: searchKeyword.value.trim() || undefined,
@@ -386,7 +391,7 @@ onMounted(() => {
     <div class="page-inner">
       <header class="page-head">
         <div>
-          <h1>历史会议</h1>
+          <h1>{{ needsReview ? '待确认纪要' : '会议' }}</h1>
 
           <p class="page-desc">
             每一份纪要都在册。可检索、可置顶、可回听原文。
@@ -394,6 +399,9 @@ onMounted(() => {
         </div>
 
         <div class="page-head-actions">
+          <el-button v-if="needsReview" @click="router.push('/history')">全部会议</el-button>
+          <el-button @click="router.push('/drafts')">草稿</el-button>
+          <el-button type="primary" @click="router.push('/minutes')">新建会议</el-button>
           <el-button :loading="loading" @click="loadMeetings">
             刷新
           </el-button>
@@ -442,7 +450,7 @@ onMounted(() => {
       <!-- 登记簿 -->
       <div v-loading="loading" class="register sheet">
         <div class="register-head">
-          <span class="register-title">会议登记簿</span>
+          <span class="register-title">{{ needsReview ? '等待你核对' : '会议列表' }}</span>
 
           <span class="register-meta">
             {{ filteredMeetings.length }} 份显示中
@@ -486,6 +494,10 @@ onMounted(() => {
                   搜索命中放在折叠态：搜完一眼就能看出「为什么匹配」，
                   藏在展开区里等于让人逐条点开再判断。
                 -->
+                <div class="meeting-progress-line">
+                  <span>{{ minutesStatusLabel(meeting) }}</span>
+                  <span>行动项 {{ meeting.doneTodoCount ?? 0 }}/{{ meeting.todoCount ?? 0 }} 已完成</span>
+                </div>
                 <div v-if="meeting.hits?.length" class="reg-hits">
                   <span v-for="(hit, index) in meeting.hits" :key="index" class="reg-hit">
                     <em>{{ HIT_FIELDS[hit.field] }}</em>{{ hit.text }}

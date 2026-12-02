@@ -20,6 +20,7 @@ import { NotificationsModule } from './notifications/notifications.module'
 import { PlatformModule } from './platforms/platform.module'
 import { SystemModule } from './system/system.module'
 import { JwtAuthGuard } from './auth/jwt-auth.guard'
+import { VideoModule } from './video/video.module'
 
 @Module({
   imports: [
@@ -48,6 +49,7 @@ import { JwtAuthGuard } from './auth/jwt-auth.guard'
     NotificationsModule,
     // 会议平台接入（腾讯会议回调、云录制同步）
     PlatformModule,
+    VideoModule,
     // 后台任务可观测：job_runs 与 /api/system/jobs
     SystemModule,
   ],

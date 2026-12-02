@@ -30,7 +30,7 @@ const tenantId = computed(() => authStore.user?.activeTenantId ?? '')
 const canManage = computed(() => {
   const role = currentUser.value?.tenantRole
 
-  return role === 'OWNER' || role === 'ADMIN'
+  return currentUser.value?.tenantType === 'COMPANY' && (role === 'OWNER' || role === 'ADMIN')
 })
 
 const isOwner = computed(() => currentUser.value?.tenantRole === 'OWNER')
@@ -60,6 +60,7 @@ const isSelf = (member: TenantMember) => member.id === currentUser.value?.id
  * 不能移自己、不能移所有者、只有所有者能移管理员。
  */
 const canRemove = (member: TenantMember) => {
+  if (!canManage.value) return false
   if (isSelf(member)) return false
   if (member.role === 'OWNER') return false
   if (member.role === 'ADMIN' && !isOwner.value) return false
@@ -154,6 +155,7 @@ const inviteLink = computed(() =>
 )
 
 const openInvite = () => {
+  if (!canManage.value) return
   createdInvite.value = null
   inviteForm.role = 'MEMBER'
   inviteForm.phone = ''
@@ -162,6 +164,7 @@ const openInvite = () => {
 }
 
 const submitInvite = async () => {
+  if (!canManage.value || inviteCreating.value) return
   inviteCreating.value = true
 
   try {
@@ -254,7 +257,7 @@ onMounted(async () => {
       </header>
 
       <div v-if="!canManage" class="notice">
-        只有空间所有者与管理员可以管理成员。
+        只有企业空间的所有者与管理员可以管理成员。
       </div>
 
       <template v-else>

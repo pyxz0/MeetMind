@@ -65,7 +65,7 @@ export class AuthController {
   /** 当前登录用户信息与权限位，前端据此渲染菜单和按钮 */
   @Get('me')
   me(@CurrentUser() user: AuthenticatedUser) {
-    return this.authService.getProfile(user.id);
+    return this.authService.getProfile(user.id, user.activeTenantId);
   }
 
   /**

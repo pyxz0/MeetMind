@@ -2,7 +2,7 @@ import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import type { PrismaService } from '../common/prisma.service';
 import type { AuthenticatedUser } from '../auth/auth.decorators';
 import { PERMISSIONS, hasPermission } from '../auth/permissions';
-import type { TenantTypeName } from '../auth/permissions';
+import type { TenantRoleName, TenantTypeName } from '../auth/permissions';
 
 /**
  * 当前用户在某场会议中的身份。
@@ -71,18 +71,19 @@ export const hasTenantWideMeetingAccess = (user: AuthenticatedUser) =>
  * 权限判定分散在各处是这类系统最常见的漏洞来源。
  */
 const buildCapabilities = (params: {
-  user: AuthenticatedUser;
+  resourceTenantRole: TenantRoleName | null;
   access: MeetingAccess;
   audioOpen: boolean;
 }): MeetingCapabilities => {
-  const { user, access, audioOpen } = params;
+  const { resourceTenantRole, access, audioOpen } = params;
 
   const isOwner = access === 'owner';
   const isLeader = access === 'leader';
   const isMember = access === 'member';
 
   // 租户管理员及以上：可读写本租户全部会议，但不等于「拥有」
-  const privilegedEdit = hasPermission(user, PERMISSIONS.MEETING_UPDATE_ALL);
+  const privilegedEdit =
+    resourceTenantRole === 'OWNER' || resourceTenantRole === 'ADMIN';
 
   /**
    * 录音开关只对负责人、创建者放行。
@@ -106,7 +107,7 @@ const buildCapabilities = (params: {
      */
     canListenAudio: audioController || audioOpen,
     canDelete: isOwner || privilegedEdit,
-    canShare: isOwner || hasPermission(user, PERMISSIONS.MEETING_SHARE_ALL),
+    canShare: isOwner || privilegedEdit,
     isOwner,
     isLeader,
     isMember,
@@ -146,12 +147,12 @@ export async function resolveMeetingAccess(
       ownerId: true,
       audioOpen: true,
       tenantId: true,
-      tenant: { select: { type: true } },
+      tenant: { select: { type: true, status: true } },
       leaders: { select: { userId: true } },
     },
   });
 
-  if (!meeting) {
+  if (!meeting || meeting.tenant.status !== 'ACTIVE') {
     return null;
   }
 
@@ -179,7 +180,7 @@ export async function resolveMeetingAccess(
     tenantId: meeting.tenantId,
     tenantType: meeting.tenant.type,
     capabilities: buildCapabilities({
-      user,
+      resourceTenantRole: membership?.role ?? null,
       access,
       audioOpen: meeting.audioOpen,
     }),
@@ -195,10 +196,11 @@ export async function resolveMeetingAccess(
   }
 
   // 本租户的管理员可访问全部会议（企业会议走到这里，membership 一定存在）
-  if (membership && (membership.role === 'OWNER' || membership.role === 'ADMIN')) {
-    return finish(
-      hasPermission(user, PERMISSIONS.MEETING_UPDATE_ALL) ? 'edit' : 'read',
-    );
+  if (
+    membership &&
+    (membership.role === 'OWNER' || membership.role === 'ADMIN')
+  ) {
+    return finish('edit');
   }
 
   // 成员：可读 + 可勾选待办
@@ -297,9 +299,7 @@ export async function assertCanToggleAudio(
   const result = await assertCanRead(prisma, user, meetingId);
 
   if (!result.capabilities.canToggleAudio) {
-    throw new ForbiddenException(
-      '只有会议创建者或负责人可以控制录音开放',
-    );
+    throw new ForbiddenException('只有会议创建者或负责人可以控制录音开放');
   }
 
   return result;
@@ -330,15 +330,13 @@ export async function assertCanOwn(
   prisma: PrismaService,
   user: AuthenticatedUser,
   meetingId: number,
-): Promise<{ ownerId: number }> {
+): Promise<MeetingAccessResult> {
   const result = await assertCanRead(prisma, user, meetingId);
 
   // 租户管理员可代为删除/管理他人会议，但不改变「拥有者」语义
-  const isPrivileged = hasPermission(user, PERMISSIONS.MEETING_SHARE_ALL);
-
-  if (result.access !== 'owner' && !isPrivileged) {
+  if (!result.capabilities.canShare) {
     throw new ForbiddenException('只有会议拥有者可以执行该操作');
   }
 
-  return { ownerId: result.ownerId };
+  return result;
 }

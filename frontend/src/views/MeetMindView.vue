@@ -208,8 +208,8 @@ const go = (path: string) => {
             预约会议
           </el-button>
 
-          <el-button type="primary" @click="go('/minutes/instant')">
-            开始临时会议
+          <el-button type="primary" @click="go('/minutes')">
+            新建会议
           </el-button>
         </div>
       </header>

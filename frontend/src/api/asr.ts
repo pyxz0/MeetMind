@@ -1,22 +1,53 @@
 import api from './http'
+import { validateMeetingFile } from '../utils/meetingFiles'
+
+export interface RecordingReadiness {
+  ready: boolean
+  provider: string
+  checks: { provider: boolean; publicUrl: boolean; ffmpeg: boolean }
+  message: string
+}
+
+export const getRecordingReadiness = async (): Promise<RecordingReadiness> =>
+  (await api.get<RecordingReadiness>('/asr/status')).data
 
 /** 转写任务状态 */
 export type AsrStatus = 'PENDING' | 'RUNNING' | 'SUCCEEDED' | 'FAILED'
 
+export interface AsrFailure {
+  code: string
+  message: string
+  action: 'configure' | 'retry' | 'review_source'
+  retryable: boolean
+}
+
 export interface AsrJob {
   id: number
+  meetingId: number | null
   filename: string
   sizeBytes: number
   status: AsrStatus
   transcript: string | null
   durationSec: number | null
   error: string | null
+  failure?: AsrFailure | null
   /** mock 表示当前用的是本地占位通道，不是真实转写 */
   provider: string
-  /** 带签名的文件地址，可直接试听；一小时后过期 */
+  /** 需按当前用户权限鉴权的音频地址 */
   fileUrl: string | null
   createdAt: string
+  autoGenerate?: boolean
+  generationId?: number | null
 }
+
+export const processMeetingRecording = async (meetingId: number): Promise<AsrJob> =>
+  (await api.post<AsrJob>(`/asr/meetings/${meetingId}/process`)).data
+
+export const retryRecordingProcessing = async (id: number): Promise<AsrJob> =>
+  (await api.post<AsrJob>(`/asr/jobs/${id}/retry`)).data
+
+export const composeMeetingSources = async (meetingId: number, jobIds: number[]): Promise<{ content: string; requiresEditing: boolean }> =>
+  (await api.post(`/asr/meetings/${meetingId}/compose`, { jobIds })).data
 
 /**
  * 上传录音 / 会议文件，创建转写任务。
@@ -26,10 +57,14 @@ export interface AsrJob {
  */
 export const uploadAsrJob = async (
   file: File,
-  onProgress?: (percent: number) => void
+  onProgress?: (percent: number) => void,
+  meetingId?: number
 ): Promise<AsrJob> => {
+  const error = validateMeetingFile(file)
+  if (error) throw new Error(error)
   const form = new FormData()
   form.append('file', file)
+  if (meetingId) form.append('meetingId', String(meetingId))
 
   const response = await api.post<AsrJob>('/asr/jobs', form, {
     headers: { 'Content-Type': 'multipart/form-data' },
@@ -44,8 +79,8 @@ export const uploadAsrJob = async (
   return response.data
 }
 
-export const listAsrJobs = async (): Promise<AsrJob[]> => {
-  const response = await api.get<AsrJob[]>('/asr/jobs')
+export const listAsrJobs = async (meetingId?: number): Promise<AsrJob[]> => {
+  const response = await api.get<AsrJob[]>('/asr/jobs', { params: { meetingId } })
 
   return response.data
 }

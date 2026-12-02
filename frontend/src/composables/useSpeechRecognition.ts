@@ -196,10 +196,11 @@ export const useSpeechRecognition = ({
 
       if (
         event.error === 'not-allowed' ||
-        event.error === 'service-not-allowed'
+        event.error === 'service-not-allowed' || event.error === 'network' || event.error === 'audio-capture'
       ) {
         isRecording.value = false
         isPaused.value = false
+        stoppedByUser = true
 
         onBlocked?.()
       }

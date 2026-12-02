@@ -19,8 +19,8 @@ interface TencentAsrOptions {
 /**
  * 腾讯云录音文件识别。
  *
- * 为什么用它：服务器就在腾讯云广州，内网直连、账单合并，
- * 而且「录音文件识别」是异步任务模式 —— 一小时的会议不需要一直挂着 HTTP 请求。
+ * 「录音文件识别」是异步任务模式，一小时的会议不需要一直挂着 HTTP 请求。
+ * 通过公网调用，与 MeetMind 自身部署在哪家云服务无关。
  *
  * 关键约束：服务商是按 URL 拉文件的，所以必须先把音频暴露成一个
  * 带签名、有时效的公网地址（见 asr-file-url.ts），不能只给鉴权接口。
@@ -30,14 +30,13 @@ export class TencentAsrProvider implements AsrProvider {
 
   constructor(private readonly options: TencentAsrOptions) {}
 
-  async submit(url: string, format: string): Promise<AsrSubmitResult> {
+  async submit(url: string, _format: string): Promise<AsrSubmitResult> {
     const response = await this.call('CreateRecTask', {
       // 16k_zh：中文通用模型，会议场景够用
-      EngSerViceType: '16k_zh',
-      // 1 = 通过 URL 拉取（0 是直接传 base64，长会议超限）
-      SourceType: 1,
+      EngineModelType: '16k_zh',
+      // CreateRecTask: 0 = URL; 1 = base64 body. Format is detected from the file.
+      SourceType: 0,
       Url: url,
-      VoiceFormat: format,
       ChannelNum: 1,
       // 0 = 只返回文本，不做词级时间戳
       ResTextFormat: 0,
@@ -63,14 +62,14 @@ export class TencentAsrProvider implements AsrProvider {
 
     const data = response?.Data ?? {};
     /** 0 等待中 / 1 识别中 / 2 成功 / 3 失败 */
-    const status = Number(data.TaskStatus);
+    const status = Number(data.Status);
 
     if (status === 2) {
       return {
         status: 'done',
         text: String(data.Result ?? '').trim(),
-        durationSec: data.AudioDuration
-          ? Math.round(Number(data.AudioDuration) / 1000)
+        durationSec: data.AudioDuration != null
+          ? Math.round(Number(data.AudioDuration))
           : undefined,
       };
     }
@@ -82,7 +81,8 @@ export class TencentAsrProvider implements AsrProvider {
       };
     }
 
-    return { status: 'running' };
+    if (status === 0 || status === 1) return { status: 'running' };
+    throw new Error('腾讯云 ASR 返回了无法识别的任务状态');
   }
 
   /**
@@ -129,6 +129,7 @@ export class TencentAsrProvider implements AsrProvider {
       `SignedHeaders=content-type;host, Signature=${signature}`;
 
     const response = await fetch(`https://${HOST}`, {
+      signal: AbortSignal.timeout(30_000),
       method: 'POST',
       headers: {
         Authorization: authorization,

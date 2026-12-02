@@ -138,6 +138,7 @@ export class AuthService {
     }
 
     await this.audit.record(user, {
+      tenantId: null,
       action: 'auth.login',
       resourceType: 'user',
       resourceId: user.id,
@@ -246,6 +247,7 @@ export class AuthService {
     }
 
     await this.audit.record(user, {
+      tenantId: null,
       action: 'auth.login',
       resourceType: 'user',
       resourceId: user.id,
@@ -263,7 +265,7 @@ export class AuthService {
   }
 
   /** 读取当前登录用户（守卫已校验，这里只做视图转换） */
-  async getProfile(userId: number): Promise<PublicUser> {
+  async getProfile(userId: number, requestTenantId?: string): Promise<PublicUser> {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       include: {
@@ -281,7 +283,7 @@ export class AuthService {
       throw new UnauthorizedException('账号不可用');
     }
 
-    return this.toPublicUser(user, this.resolveSpace(user));
+    return this.toPublicUser(user, this.resolveSpace({ ...user, activeTenantId: requestTenantId ?? user.activeTenantId }));
   }
 
   /**
@@ -295,7 +297,7 @@ export class AuthService {
    * 这样普通用户无需 user:manage 权限也能维护自己的账号。
    */
   async updateOwnProfile(
-    actor: Pick<AuthenticatedUser, 'id' | 'impersonatedBy'>,
+    actor: Pick<AuthenticatedUser, 'id' | 'impersonatedBy'> & { activeTenantId?: string },
     input: {
       name?: string;
       avatar?: string;
@@ -447,6 +449,7 @@ export class AuthService {
      * 便于按动作筛选；只记改了哪些字段，绝不落密码内容。
      */
     await this.audit.record(actor, {
+      tenantId: null,
       action: 'user.self_update',
       resourceType: 'user',
       resourceId: updated.id,
@@ -459,7 +462,7 @@ export class AuthService {
       },
     });
 
-    const view = this.toPublicUser(updated, this.resolveSpace(updated));
+    const view = this.toPublicUser(updated, this.resolveSpace({ ...updated, activeTenantId: actor.activeTenantId ?? updated.activeTenantId }));
 
     /**
      * 改密后旧令牌全部失效，这里给当前会话补发一枚新的，
@@ -685,6 +688,7 @@ export class AuthService {
     await this.audit.record(
       { id: user.id, activeTenantId: user.activeTenantId },
       {
+        tenantId: null,
         action: 'user.password_reset_request',
         resourceType: 'user',
         resourceId: user.id,
@@ -779,6 +783,7 @@ export class AuthService {
     await this.audit.record(
       { id: user.id, activeTenantId: user.activeTenantId },
       {
+        tenantId: null,
         action: 'user.password_reset',
         resourceType: 'user',
         resourceId: user.id,

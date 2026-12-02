@@ -1,3 +1,4 @@
+import { RequireTenantContext } from '../auth/auth.decorators';
 import { Controller, Get, Query } from '@nestjs/common';
 import { AuditService } from './audit.service';
 import { AuditQueryDto } from './dto/audit.dto';
@@ -18,8 +19,9 @@ export class AuditController {
    * 只对具备 audit:read 的角色开放（管理员及以上）。
    */
   @Get()
+  @RequireTenantContext()
   @RequirePermissions(PERMISSIONS.AUDIT_READ)
-  list(@Query() query: AuditQueryDto, @CurrentUser() _user: AuthenticatedUser) {
-    return this.auditService.list(query);
+  list(@Query() query: AuditQueryDto, @CurrentUser() user: AuthenticatedUser) {
+    return this.auditService.list(user.activeTenantId, query);
   }
 }

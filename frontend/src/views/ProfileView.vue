@@ -9,8 +9,8 @@ const router = useRouter()
 
 const user = computed(() => authStore.user)
 
-/** 管理员及以上才有「用户管理」入口 */
-const canManageUsers = computed(() => authStore.can('user:read'))
+/** 全局账号管理只对非代登的平台超管显示。 */
+const canManageUsers = computed(() => authStore.user?.role === 'SUPER_ADMIN' && !authStore.isImpersonating.value)
 
 /** 审计日志入口：需要 audit:read（管理员及以上） */
 const canViewAudit = computed(() => authStore.can('audit:read'))

@@ -92,6 +92,7 @@ const buildPrisma = (over: Record<string, any> = {}) => {
       deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
     },
     /** 邀请次数扣减用的是原生 SQL，mock 成"扣成功" */
+    $executeRaw: jest.fn().mockResolvedValue(1),
     $queryRaw: jest.fn().mockResolvedValue([{ used_count: 1 }]),
     user: {
       update: jest.fn().mockResolvedValue({}),
@@ -172,7 +173,7 @@ describe('TenantsService.switchActive', () => {
     const prisma = buildPrisma();
     prisma.membership.findUnique.mockResolvedValue({
       role: 'ADMIN',
-      tenant: { id: COMPANY, name: '测试公司', type: 'COMPANY' },
+      tenant: { id: COMPANY, name: '测试公司', type: 'COMPANY', status: 'ACTIVE' },
     });
 
     const service = new TenantsService(prisma, buildAudit());
@@ -186,25 +187,24 @@ describe('TenantsService.switchActive', () => {
     expect(result.permissions).toContain('meeting:read:all');
   });
 
-  /** 已经在目标空间时不必再写库 */
-  it('切换到当前空间时不发更新语句', async () => {
+  it('请求空间已匹配时仍更新最近选择，避免借用其他标签页的偏好', async () => {
     const prisma = buildPrisma();
     prisma.membership.findUnique.mockResolvedValue({
       role: 'OWNER',
-      tenant: { id: PERSONAL, name: '我的空间', type: 'PERSONAL' },
+      tenant: { id: PERSONAL, name: '我的空间', type: 'PERSONAL', status: 'ACTIVE' },
     });
 
     const service = new TenantsService(prisma, buildAudit());
     await service.switchActive(user({ activeTenantId: PERSONAL }), PERSONAL);
 
-    expect(prisma.user.update).not.toHaveBeenCalled();
+    expect(prisma.user.update).toHaveBeenCalledWith({ where: { id: 1 }, data: { activeTenantId: PERSONAL } });
   });
 });
 
 describe('TenantsService.listMembers', () => {
   it('普通成员看不了成员列表（404）', async () => {
     const prisma = buildPrisma();
-    prisma.membership.findUnique.mockResolvedValue({ role: 'MEMBER' });
+    prisma.membership.findUnique.mockResolvedValue({ role: 'MEMBER', tenant: { type: 'COMPANY', status: 'ACTIVE' } });
 
     const service = new TenantsService(prisma, buildAudit());
 
@@ -215,7 +215,7 @@ describe('TenantsService.listMembers', () => {
 
   it('管理员能拿到带角色的成员列表', async () => {
     const prisma = buildPrisma();
-    prisma.membership.findUnique.mockResolvedValue({ role: 'ADMIN' });
+    prisma.membership.findUnique.mockResolvedValue({ role: 'ADMIN', tenant: { type: 'COMPANY', status: 'ACTIVE' } });
     prisma.membership.findMany.mockResolvedValue([
       {
         role: 'OWNER',
@@ -237,7 +237,7 @@ describe('TenantsService.removeMember', () => {
 
   it('不能移除自己', async () => {
     const prisma = buildPrisma();
-    prisma.membership.findUnique.mockResolvedValue({ role: 'OWNER' });
+    prisma.membership.findUnique.mockResolvedValue({ role: 'OWNER', tenant: { type: 'COMPANY', status: 'ACTIVE' } });
 
     const service = new TenantsService(prisma, buildAudit());
 
@@ -250,7 +250,7 @@ describe('TenantsService.removeMember', () => {
     const prisma = buildPrisma();
     // 第一次是操作者自己，第二次是目标成员
     prisma.membership.findUnique
-      .mockResolvedValueOnce({ role: 'ADMIN' })
+      .mockResolvedValueOnce({ role: 'ADMIN', tenant: { type: 'COMPANY', status: 'ACTIVE' } })
       .mockResolvedValueOnce({
         role: 'OWNER',
         user: { id: 2, name: '李四', activeTenantId: COMPANY },
@@ -266,7 +266,7 @@ describe('TenantsService.removeMember', () => {
   it('ADMIN 不能移除另一个 ADMIN', async () => {
     const prisma = buildPrisma();
     prisma.membership.findUnique
-      .mockResolvedValueOnce({ role: 'ADMIN' })
+      .mockResolvedValueOnce({ role: 'ADMIN', tenant: { type: 'COMPANY', status: 'ACTIVE' } })
       .mockResolvedValueOnce({
         role: 'ADMIN',
         user: { id: 2, name: '李四', activeTenantId: COMPANY },
@@ -282,7 +282,7 @@ describe('TenantsService.removeMember', () => {
   it('移除目标不存在时 404', async () => {
     const prisma = buildPrisma();
     prisma.membership.findUnique
-      .mockResolvedValueOnce({ role: 'OWNER' })
+      .mockResolvedValueOnce({ role: 'OWNER', tenant: { type: 'COMPANY', status: 'ACTIVE' } })
       .mockResolvedValueOnce(null);
 
     const service = new TenantsService(prisma, buildAudit());
@@ -299,7 +299,7 @@ describe('TenantsService.removeMember', () => {
   it('移除后把对方的当前空间回落到个人空间', async () => {
     const prisma = buildPrisma();
     prisma.membership.findUnique
-      .mockResolvedValueOnce({ role: 'OWNER' })
+      .mockResolvedValueOnce({ role: 'OWNER', tenant: { type: 'COMPANY', status: 'ACTIVE' } })
       .mockResolvedValueOnce({
         role: 'MEMBER',
         user: { id: 2, name: '李四', activeTenantId: COMPANY },
@@ -322,7 +322,7 @@ describe('TenantsService.removeMember', () => {
   it('对方当前空间不是这里时不改他的 active', async () => {
     const prisma = buildPrisma();
     prisma.membership.findUnique
-      .mockResolvedValueOnce({ role: 'OWNER' })
+      .mockResolvedValueOnce({ role: 'OWNER', tenant: { type: 'COMPANY', status: 'ACTIVE' } })
       .mockResolvedValueOnce({
         role: 'MEMBER',
         user: { id: 2, name: '李四', activeTenantId: PERSONAL },
@@ -364,7 +364,7 @@ describe('TenantsService.listMine', () => {
 describe('TenantsService.createInvite', () => {
   it('不能邀请所有者 —— 转让是独立操作，不能走链接', async () => {
     const prisma = buildPrisma();
-    prisma.membership.findUnique.mockResolvedValue({ role: 'OWNER' });
+    prisma.membership.findUnique.mockResolvedValue({ role: 'OWNER', tenant: { type: 'COMPANY', status: 'ACTIVE' } });
 
     const service = new TenantsService(prisma, buildAudit());
 
@@ -375,7 +375,7 @@ describe('TenantsService.createInvite', () => {
 
   it('管理员不能邀请管理员，只有所有者可以', async () => {
     const prisma = buildPrisma();
-    prisma.membership.findUnique.mockResolvedValue({ role: 'ADMIN' });
+    prisma.membership.findUnique.mockResolvedValue({ role: 'ADMIN', tenant: { type: 'COMPANY', status: 'ACTIVE' } });
 
     const service = new TenantsService(prisma, buildAudit());
 
@@ -389,7 +389,7 @@ describe('TenantsService.createInvite', () => {
    */
   it('返回明文令牌，但入库的是它的哈希', async () => {
     const prisma = buildPrisma();
-    prisma.membership.findUnique.mockResolvedValue({ role: 'OWNER' });
+    prisma.membership.findUnique.mockResolvedValue({ role: 'OWNER', tenant: { type: 'COMPANY', status: 'ACTIVE' } });
 
     const service = new TenantsService(prisma, buildAudit());
     const result = await service.createInvite(user(), COMPANY, {});
@@ -404,7 +404,7 @@ describe('TenantsService.createInvite', () => {
 
   it('次数上限被夹到 1..50', async () => {
     const prisma = buildPrisma();
-    prisma.membership.findUnique.mockResolvedValue({ role: 'OWNER' });
+    prisma.membership.findUnique.mockResolvedValue({ role: 'OWNER', tenant: { type: 'COMPANY', status: 'ACTIVE' } });
 
     const service = new TenantsService(prisma, buildAudit());
 
@@ -423,7 +423,8 @@ describe('TenantsService.acceptInvite', () => {
     maxUses: 1,
     usedCount: 0,
     expiresAt: new Date(Date.now() + 86400_000),
-    tenant: { name: '测试公司' },
+    createdBy: 9,
+    tenant: { name: '测试公司', type: 'COMPANY', status: 'ACTIVE' },
     ...over,
   });
 
@@ -468,7 +469,7 @@ describe('TenantsService.acceptInvite', () => {
   it('已属于别的企业时拒绝', async () => {
     const prisma = buildPrisma();
     prisma.tenantInvite.findUnique.mockResolvedValue(invite());
-    prisma.membership.findUnique.mockResolvedValue(null);
+    prisma.membership.findUnique.mockResolvedValueOnce(null).mockResolvedValue({ role: 'OWNER', user: { isActive: true } });
     prisma.membership.findFirst.mockResolvedValue({
       tenant: { name: '另一家公司' },
     });
@@ -487,7 +488,7 @@ describe('TenantsService.acceptInvite', () => {
   it('已是成员时幂等成功，不消耗次数', async () => {
     const prisma = buildPrisma();
     prisma.tenantInvite.findUnique.mockResolvedValue(invite());
-    prisma.membership.findUnique.mockResolvedValue({ role: 'MEMBER' });
+    prisma.membership.findUnique.mockResolvedValue({ role: 'MEMBER', tenant: { type: 'COMPANY', status: 'ACTIVE' } });
 
     const service = new TenantsService(prisma, buildAudit());
     const result = await service.acceptInvite(user(), 'x');
@@ -508,7 +509,7 @@ describe('TenantsService.acceptInvite', () => {
     prisma.tenantInvite.findUnique.mockResolvedValue(
       invite({ usedCount: 1, maxUses: 1 }),
     );
-    prisma.membership.findUnique.mockResolvedValue({ role: 'MEMBER' });
+    prisma.membership.findUnique.mockResolvedValue({ role: 'MEMBER', tenant: { type: 'COMPANY', status: 'ACTIVE' } });
 
     const service = new TenantsService(prisma, buildAudit());
     const result = await service.acceptInvite(user(), 'x');
@@ -519,7 +520,7 @@ describe('TenantsService.acceptInvite', () => {
   it('正常接受：建成员、切当前空间、扣一次', async () => {
     const prisma = buildPrisma();
     prisma.tenantInvite.findUnique.mockResolvedValue(invite());
-    prisma.membership.findUnique.mockResolvedValue(null);
+    prisma.membership.findUnique.mockResolvedValueOnce(null).mockResolvedValue({ role: 'OWNER', user: { isActive: true } });
     prisma.membership.findFirst.mockResolvedValue(null);
 
     const service = new TenantsService(prisma, buildAudit());
@@ -543,7 +544,7 @@ describe('TenantsService.acceptInvite', () => {
   it('原子扣减失败时不建 membership', async () => {
     const prisma = buildPrisma();
     prisma.tenantInvite.findUnique.mockResolvedValue(invite());
-    prisma.membership.findUnique.mockResolvedValue(null);
+    prisma.membership.findUnique.mockResolvedValueOnce(null).mockResolvedValue({ role: 'OWNER', user: { isActive: true } });
     prisma.membership.findFirst.mockResolvedValue(null);
     prisma.$queryRaw.mockResolvedValue([]);
 

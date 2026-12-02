@@ -1,4 +1,6 @@
 import {
+  IsInt,
+  Min,
   IsOptional,
   IsString,
   IsUUID,
@@ -7,6 +9,11 @@ import {
 } from 'class-validator';
 
 export class GenerateMeetingDto {
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  meetingId?: number;
+
   @IsString()
   @MinLength(1)
   @MaxLength(10000)

@@ -81,7 +81,10 @@ const startChat = async () => {
   try {
     const { conversationId } = await openConversation(profile.value.id)
     visible.value = false
-    void router.push(`/messages/${conversationId}`)
+    void router.push({
+      path: '/inbox',
+      query: { tab: 'messages', conversation: String(conversationId) },
+    })
   } catch (error: any) {
     const message = error?.response?.data?.message ?? '打开会话失败'
     ElMessage.error(Array.isArray(message) ? message.join('；') : message)

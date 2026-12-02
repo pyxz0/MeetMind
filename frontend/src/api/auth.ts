@@ -32,7 +32,7 @@ export const register = async (data: {
 
 /** 拉取当前登录用户（刷新页面后恢复权限） */
 export const fetchMe = async (): Promise<CurrentUser> => {
-  const response = await api.get<CurrentUser>('/auth/me')
+  const response = await api.get<CurrentUser>('/auth/me', { timeout: 15000 })
 
   return response.data
 }

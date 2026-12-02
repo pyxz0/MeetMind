@@ -17,17 +17,17 @@
 
 :root {
   /* 纸与桌面：冷调白纸，和 logo 的蓝紫同一温度 */
-  --paper: #fbfbfd;
-  --paper-2: #f3f4f9;
-  --paper-3: #eceef5;
-  --desk: #e6e8f0;
+  --paper: #ffffff;
+  --paper-2: #f7f8fa;
+  --paper-3: #eef0f4;
+  --desk: #f5f6f8;
 
   /* 墨：带一点蓝的近黑，不用纯黑 */
   --ink: #151a2e;
   --ink-2: #4e556c;
   --ink-3: #6f778f;
-  --rule: #d5d9e5;
-  --rule-soft: #e6e9f1;
+  --rule: #e1e5ec;
+  --rule-soft: #edf0f4;
 
   /* 品牌：直接取自 logo 的蓝 → 靛 → 紫 */
   --brand: #4f46e5;
@@ -85,14 +85,14 @@
   --field: #ffffff;
 
   /* 字体：全部系统字面，不下载字体文件 */
-  --song: "SimSun", "宋体", "Noto Serif CJK SC", "Songti SC", Georgia, serif;
-  --fang: "FangSong", "仿宋", "Songti SC", Georgia, serif;
+  --song: var(--ui);
+  --fang: var(--ui);
   --ui: "Microsoft YaHei", "微软雅黑", "PingFang SC", system-ui, -apple-system,
     "Segoe UI", sans-serif;
   --num: "Consolas", "Courier New", ui-monospace, monospace;
 
   /* 尺度 */
-  --rail: 276px;
+  --rail: 200px;
   --page-max: 1120px;
 
   /* ============ Element Plus 主题变量 ============ */
@@ -168,15 +168,15 @@
   --el-fill-color-darker: #e6e9f1;
   --el-fill-color-blank: #fbfbfd;
 
-  --el-border-radius-base: 2px;
-  --el-border-radius-small: 2px;
+  --el-border-radius-base: 6px;
+  --el-border-radius-small: 4px;
   --el-border-radius-round: 999px;
   --el-border-radius-circle: 50%;
 
   --el-font-family: var(--ui);
-  --el-font-size-base: 13.5px;
-  --el-font-size-small: 12.5px;
-  --el-font-size-large: 14.5px;
+  --el-font-size-base: 14px;
+  --el-font-size-small: 13px;
+  --el-font-size-large: 16px;
 
   --el-box-shadow: 0 12px 32px rgba(21, 26, 46, 0.1);
   --el-box-shadow-light: 0 6px 18px rgba(21, 26, 46, 0.07);
@@ -229,7 +229,7 @@ body,
 body {
   background: var(--desk);
   color: var(--ink);
-  font: 14px/1.6 var(--ui);
+  font: 16px/1.6 var(--ui);
   letter-spacing: 0.01em;
 }
 
@@ -240,7 +240,7 @@ h3 {
   font-family: var(--song);
   font-weight: 700;
   color: var(--ink);
-  letter-spacing: 0.04em;
+  letter-spacing: 0;
   line-height: 1.3;
 }
 
@@ -284,7 +284,7 @@ p {
 /* 一页纸的容器：桌面底色 + 居中内容 */
 .page {
   min-height: 100vh;
-  padding: 38px 44px 72px;
+  padding: 32px 36px 64px;
 }
 
 .page-inner {
@@ -348,6 +348,7 @@ p {
 .sheet {
   background: var(--paper);
   border: 1px solid var(--rule);
+  border-radius: 8px;
 }
 
 .sheet-pad {
@@ -383,7 +384,7 @@ p {
   font-family: var(--song);
   font-size: 16.5px;
   font-weight: 700;
-  letter-spacing: 0.09em;
+  letter-spacing: 0;
 }
 
 .sec-x {
@@ -396,7 +397,7 @@ p {
 /* 段落的两种字面 */
 .prose {
   font-family: var(--fang);
-  font-size: 15.5px;
+  font-size: 16px;
   line-height: 1.9;
   color: var(--ink-body);
   letter-spacing: 0.01em;
@@ -1381,4 +1382,37 @@ button.m-status:disabled {
     transition-duration: 0.001ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* 工作界面：明确的字号与触控尺寸；文档字面只在打印时使用。 */
+.page-head h1 { font-size: 28px; letter-spacing: -.02em; }
+.page-head .page-desc { font-size: 14px; line-height: 1.7; }
+.el-button { border-radius: 6px; font-size: 14px; min-height: 34px; letter-spacing: 0; }
+.el-button.is-link, .el-button.is-text { min-height: 28px; }
+.el-input__wrapper, .el-select__wrapper, .el-textarea__inner { border-radius: 6px; }
+.el-input__inner, .el-textarea__inner, .el-select__placeholder, .el-form-item__label { font-size: 14px; }
+.el-dialog, .el-message-box, .el-card { border-radius: 10px; }
+.el-dialog__title, .register-title, .reg-title { letter-spacing: 0; }
+.el-dialog__body { font-size: 15px; }
+.el-table, .el-tabs__item { font-size: 14px; }
+.el-table th.el-table__cell, .el-tag, .m-status { font-size: 13px; }
+.m-status { height: 27px; border-radius: 5px; }
+.sec-x, .reg-sub, .register-meta { font-size: 13px; }
+.reg-head { padding-top: 17px; padding-bottom: 17px; }
+.reg-title { font-size: 16px; }
+.sec-n { display: none; }
+@media(max-width:640px) { .page { padding: 24px 16px 48px; } }
+@media print {
+  :root { --song: "SimSun", "Songti SC", serif; --fang: "FangSong", "Songti SC", serif; }
+  .app .side, .foot-actions, .review-actions, .back-row, .review-hint, .review-warnings, .no-source-hint { display: none !important; }
+  .page { padding: 0 !important; } .sheet { border: 0; } body { background: white; }
+}
+:root .meeting-progress-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  color: var(--ink-3, #64748b);
+  font-size: 13px;
+  line-height: 1.6;
+  margin: 8px 0;
 }

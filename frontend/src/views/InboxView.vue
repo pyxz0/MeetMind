@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, defineAsyncComponent, onMounted, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
   getInbox,
@@ -11,10 +11,17 @@ import {
 } from '../api/inbox'
 import { claimTodo } from '../api/meeting'
 import { useInboxStore } from '../composables/inboxStore'
+import { useMessageStore } from '../composables/messageStore'
 import UserProfileDialog from '../components/UserProfileDialog.vue'
 import InboxTodoDrawer from '../components/InboxTodoDrawer.vue'
+import { useVisiblePolling } from '../composables/visiblePolling'
+import axios from 'axios'
+
+const MessagesView = defineAsyncComponent(() => import('./MessagesView.vue'))
 
 const router = useRouter()
+const route = useRoute()
+const isActions = computed(() => route.path === '/actions')
 
 /** 个人主页名片：点提交人打开 */
 const profileVisible = ref(false)
@@ -27,12 +34,27 @@ const openProfile = (userId?: number | null) => {
   profileVisible.value = true
 }
 const inboxStore = useInboxStore()
+const messageStore = useMessageStore()
 
 const loading = ref(false)
 const data = ref<InboxData>({ notifications: [], todos: [], unreadCount: 0, seenAt: null })
 
-/** 当前标签页：通知 / 待办 / 验收 */
-const activeTab = ref<'notifications' | 'todos' | 'reviews'>('notifications')
+/** 标签由 URL 保存，支持刷新、后退与会话直链。 */
+const activeTab = computed({
+  get: () => isActions.value
+    ? (route.query.tab === 'reviews' ? 'reviews' : 'todos')
+    : (route.query.tab === 'messages' ? 'messages' : 'notifications'),
+  set: (tab: string) => {
+    void router.push({
+      path: isActions.value ? '/actions' : '/inbox',
+      query: {
+        ...route.query,
+        tab: tab === 'notifications' ? undefined : tab,
+        conversation: tab === 'messages' ? route.query.conversation : undefined,
+      },
+    })
+  },
+})
 
 const unreadCount = computed(() => data.value.unreadCount)
 const notificationCount = computed(() => data.value.notifications.length)
@@ -42,37 +64,44 @@ const reviewCount = computed(() => data.value.reviews?.length ?? 0)
 const rejectedCount = computed(() => data.value.rejected?.length ?? 0)
 const reviewTotal = computed(() => reviewCount.value + rejectedCount.value)
 
-const load = async () => {
-  loading.value = true
+let loadSequence = 0
+const load = async (quiet = false) => {
+  const sequence = ++loadSequence
+  if (!quiet) loading.value = true
 
   try {
-    data.value = await getInbox()
+    const result = await getInbox()
+    if (sequence !== loadSequence) return
+    data.value = result
 
     inboxStore.setUnreadCount(data.value.unreadCount)
   } catch (error: any) {
+    if (quiet || axios.isCancel(error)) return
     const message = error?.response?.data?.message ?? '收件箱加载失败'
     ElMessage.error(Array.isArray(message) ? message.join('；') : message)
   } finally {
-    loading.value = false
+    if (sequence === loadSequence) loading.value = false
   }
 }
 
 /** 标记全部通知已读 */
 const markingRead = ref(false)
+useVisiblePolling(() => load(true), 15000, () => !markingRead.value && activeTab.value !== 'messages' && !loading.value)
 
 const handleMarkRead = async () => {
   if (!unreadCount.value) return
 
   markingRead.value = true
+  loadSequence++
 
   try {
-    await markInboxRead()
+    const result = await markInboxRead()
 
     data.value.notifications = data.value.notifications.map((n) => ({ ...n, read: true }))
-    data.value.unreadCount = 0
+    data.value.unreadCount = result.unreadCount
     data.value.seenAt = new Date().toISOString()
 
-    inboxStore.setUnreadCount(0)
+    inboxStore.setUnreadCount(result.unreadCount)
 
     ElMessage.success('已全部标记为已读')
   } catch (error: any) {
@@ -122,6 +151,7 @@ const openMeeting = (meetingId: number) => {
  * 同时同步侧边栏角标。
  */
 const openNotification = async (item: InboxNotification) => {
+  loadSequence++
   if (!item.read) {
     // 先本地更新，避免等待请求导致的视觉延迟
     const target = data.value.notifications.find((n) => n.key === item.key)
@@ -155,7 +185,10 @@ const openNotification = async (item: InboxNotification) => {
   openMeeting(item.meetingId)
 }
 
-onMounted(load)
+onMounted(() => {
+  void load()
+  if (!isActions.value) void messageStore.refresh()
+})
 
 /* ---------- 待办抽屉：把「看」和「做」放在一起 ---------- */
 
@@ -220,15 +253,15 @@ const handleClaim = async (item: InboxUnclaimed) => {
     <div class="page-inner">
       <header class="page-head">
         <div>
-          <h1>收件箱</h1>
+          <h1>{{ isActions ? '行动项' : '通知' }}</h1>
 
           <p class="page-desc">
-            与你相关的会议通知与待办提醒。读完即存档。
+            {{ isActions ? '跟进任务、提交交付与验收，让会议结论得到落实。' : '查看会议通知与私信，及时了解与你相关的消息。' }}
           </p>
         </div>
 
-        <div class="page-head-actions">
-          <el-button :loading="loading" @click="load">
+        <div v-if="activeTab !== 'messages'" class="page-head-actions">
+          <el-button :loading="loading" @click="load()">
             刷新
           </el-button>
         </div>
@@ -237,7 +270,7 @@ const handleClaim = async (item: InboxUnclaimed) => {
       <section class="sheet inbox">
         <el-tabs v-model="activeTab">
           <!-- 通知 -->
-          <el-tab-pane name="notifications">
+          <el-tab-pane v-if="!isActions" name="notifications">
             <template #label>
               <span class="tab-label">
                 通知
@@ -275,8 +308,20 @@ const handleClaim = async (item: InboxUnclaimed) => {
             </ul>
           </el-tab-pane>
 
+          <el-tab-pane v-if="!isActions" name="messages" lazy>
+            <template #label>
+              <span class="tab-label">
+                私信
+                <span v-if="messageStore.unreadCount.value > 0" class="tab-badge">
+                  {{ messageStore.unreadCount.value > 99 ? '99+' : messageStore.unreadCount.value }}
+                </span>
+              </span>
+            </template>
+            <MessagesView embedded :active="activeTab === 'messages'" />
+          </el-tab-pane>
+
           <!-- 待办 -->
-          <el-tab-pane name="todos">
+          <el-tab-pane v-if="isActions" name="todos">
             <template #label>
               <span class="tab-label">
                 待办
@@ -353,7 +398,7 @@ const handleClaim = async (item: InboxUnclaimed) => {
           </el-tab-pane>
 
           <!-- 验收：待我验收 + 被打回 -->
-          <el-tab-pane name="reviews">
+          <el-tab-pane v-if="isActions" name="reviews">
             <template #label>
               <span class="tab-label">
                 验收

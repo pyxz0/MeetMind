@@ -1,26 +1,25 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, onMounted, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { useSpaceLeaveGuard } from '../composables/spaceLeaveGuard'
+import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { createScheduledMeeting, getPlatformStatus, type PlatformStatus } from '../api/meeting'
 import { listContacts, type Contact } from '../api/auth'
 import { listFriends } from '../api/friends'
 import { listMyTenants, type MyTenant } from '../api/tenants'
 import { authStore } from '../stores/auth'
+import { parseMeetingInvitation, invitationJoinText } from '../utils/meetingInvitation'
+import { builtInTemplates, listMeetingTemplates, saveMeetingTemplate, deleteMeetingTemplate, getMeetingPreparation, type MeetingTemplate, type Preparation } from '../api/preparation'
+import { stageMeetingFiles } from '../utils/sourceHandoff'
+import { validateMeetingFile } from '../utils/meetingFiles'
 
 const router = useRouter()
-
-/* ---------- 临时会议 ---------- */
-
-/** 临时会议：直接进入即时纪要流程（转写 + 生成） */
-const startInstant = () => {
-  router.push('/minutes/instant')
-}
-
-/* ---------- 正式会议 ---------- */
+const route = useRoute()
 
 const form = reactive({
   title: '',
+  agenda: '',
+  timing: 'now',
   scheduledAt: '' as string | number | Date | '',
   /**
    * 会议归属的空间。
@@ -35,6 +34,68 @@ const form = reactive({
   syncToTencent: false,
   /** 手动填写的会议号 / 入会链接 / 整段邀请文本 */
   joinText: '',
+})
+
+const templates = ref<MeetingTemplate[]>([])
+const templateChoice = ref('')
+const templateName = ref('')
+const selectedFiles = ref<File[]>([])
+let creationCompleted = false
+const addSource = (upload: { raw?: File }) => {
+  if (!upload.raw || submitting.value) return
+  const error = validateMeetingFile(upload.raw, selectedFiles.value)
+  if (error) { ElMessage.warning(`${upload.raw.name}：${error}`); return }
+  selectedFiles.value.push(upload.raw)
+  if (!form.title.trim()) form.title = upload.raw.name.replace(/\.[^.]+$/, '').slice(0, 200)
+}
+const applyPreparation = async (value: Preparation) => {
+  await loadContacts()
+  const allowed = new Set([authStore.user?.id, ...contacts.value.map(item => item.id)])
+  form.title = value.title; form.agenda = value.agenda
+  if (value.agenda.length > 10000) ElMessage.warning('已保留全部议程和未完成事项，请精简至 10000 字后创建会议')
+  form.leaderIds = value.leaderIds.filter(id => allowed.has(id))
+  form.memberIds = value.memberIds.filter(id => allowed.has(id))
+  if (form.leaderIds.length !== value.leaderIds.length || form.memberIds.length !== value.memberIds.length) ElMessage.info('已移除当前空间中不可邀请的成员，请核对名单')
+}
+const useTemplate = async () => {
+  const item = [...builtInTemplates, ...templates.value].find(value => value.id === templateChoice.value)
+  if (item) await applyPreparation(item)
+}
+const saveTemplate = async () => {
+  if (!templateName.value.trim()) { ElMessage.warning('请填写模板名称'); return }
+  try {
+    await saveMeetingTemplate({ name: templateName.value.trim(), title: form.title, agenda: form.agenda, leaderIds: form.leaderIds, memberIds: form.memberIds })
+    templates.value = await listMeetingTemplates(); templateName.value = ''; ElMessage.success('模板已保存，仅你在当前空间可见')
+  } catch (error: any) { ElMessage.error(error?.response?.data?.message ?? '模板保存失败') }
+}
+const removeTemplate = async () => {
+  if (!templates.value.some(item => item.id === templateChoice.value)) return
+  try { await deleteMeetingTemplate(templateChoice.value); templates.value = await listMeetingTemplates(); templateChoice.value = '' }
+  catch { ElMessage.error('模板删除失败') }
+}
+const hasInput = () => !!(form.title.trim() || form.agenda.trim() || form.joinText.trim() || form.scheduledAt || form.leaderIds.length || form.memberIds.length || form.syncToTencent || selectedFiles.value.length)
+const canLeave = () => {
+  if (submitting.value) { ElMessage.warning('正在创建会议，请稍候'); return false }
+  return creationCompleted || !hasInput() || window.confirm('会议尚未创建，填写的内容和所选资料将被放弃，确定离开？')
+}
+onBeforeRouteLeave(canLeave); useSpaceLeaveGuard(canLeave)
+const beforeUnload = (event: BeforeUnloadEvent) => { if (!creationCompleted && (hasInput() || submitting.value)) { event.preventDefault(); event.returnValue = '' } }
+window.addEventListener('beforeunload', beforeUnload)
+onBeforeUnmount(() => window.removeEventListener('beforeunload', beforeUnload))
+const invitationHint = ref('')
+let filledTitle = ''
+let filledTime = ''
+watch(() => form.joinText, (text) => {
+  const parsed = parseMeetingInvitation(text)
+  const changed: string[] = []
+  if (parsed.title && (!form.title.trim() || form.title === filledTitle)) {
+    form.title = parsed.title; filledTitle = parsed.title; changed.push('主题')
+  }
+  if (parsed.scheduledAt && (!form.scheduledAt || form.scheduledAt === filledTime)) {
+    form.timing = 'scheduled'; form.scheduledAt = parsed.scheduledAt
+    filledTime = parsed.scheduledAt; changed.push('时间')
+  }
+  invitationHint.value = changed.length ? `已识别并填入${changed.join('、')}，请核对时间（北京时间）后创建。` : ''
 })
 
 /** 我所属的空间；只有一个时不显示选择器 */
@@ -96,6 +157,8 @@ const loadContacts = async () => {
             phone: friend.phone,
           }))
         : await listContacts()
+    const self = authStore.user
+    if (self && !contacts.value.some(contact => contact.id === self.id)) contacts.value.unshift({ id: self.id, name: self.name, phone: self.phone })
   } catch {
     contacts.value = []
   } finally {
@@ -138,16 +201,18 @@ const submitting = ref(false)
 
 /** 时间与参会人都选好后才能提交 */
 const canSubmit = computed(
-  () => !!form.scheduledAt && !submitting.value
+  () => !!form.title.trim() && !!form.tenantId && (form.timing === 'now' || !!form.scheduledAt) && !submitting.value && !creationCompleted
 )
 
 const submit = async () => {
-  if (!form.scheduledAt) {
+  if (!canSubmit.value) return
+  if (form.agenda.length > 10000) { ElMessage.warning('请将议程精简至 10000 字以内'); return }
+  if (form.timing === 'scheduled' && !form.scheduledAt) {
     ElMessage.warning('请选择开会时间')
     return
   }
 
-  const when = new Date(form.scheduledAt)
+  const when = form.timing === 'now' ? new Date() : new Date(form.scheduledAt)
 
   if (Number.isNaN(when.getTime())) {
     ElMessage.warning('开会时间格式不正确')
@@ -159,6 +224,7 @@ const submit = async () => {
   try {
     const meeting = await createScheduledMeeting({
       title: form.title.trim() || undefined,
+      agenda: form.agenda,
       scheduledAt: when.toISOString(),
       // 空串交给后端按当前空间处理，避免这里自己猜默认值
       tenantId: form.tenantId || undefined,
@@ -167,7 +233,7 @@ const submit = async () => {
       platform:
         form.syncToTencent && platform.value?.enabled ? 'tencent' : undefined,
       // 手填的会议号/链接：接口建会成功时后端以接口返回为准
-      joinText: form.joinText.trim() || undefined
+      joinText: invitationJoinText(form.joinText)
     })
 
     /**
@@ -177,12 +243,15 @@ const submit = async () => {
     if (meeting.platformSyncError) {
       ElMessage.warning(`会议已创建，但腾讯会议同步失败：${meeting.platformSyncError}`)
     } else if (meeting.externalJoinUrl) {
-      ElMessage.success('正式会议已创建，入会链接已生成')
+      ElMessage.success('会议已创建，入会链接已生成')
     } else {
-      ElMessage.success('正式会议已创建，参会人员会在开会前 20 分钟收到提醒')
+      ElMessage.success('会议已创建，可在详情中开始记录或上传文件')
     }
 
-    router.push(`/history/${meeting.id}`)
+    creationCompleted = true
+    submitting.value = false
+    if (selectedFiles.value.length) stageMeetingFiles(meeting.id, selectedFiles.value)
+    router.push(`/history/${meeting.id}${selectedFiles.value.length ? '/upload' : ''}`)
   } catch (error: any) {
     const message = error?.response?.data?.message ?? '创建失败'
     ElMessage.error(Array.isArray(message) ? message.join('；') : message)
@@ -199,6 +268,12 @@ const submit = async () => {
  */
 onMounted(async () => {
   await loadTenants()
+  try { templates.value = await listMeetingTemplates() } catch { /* Templates are optional. */ }
+  const copyId = Number(route.query.copy)
+  if (Number.isInteger(copyId) && copyId > 0) {
+    try { await applyPreparation(await getMeetingPreparation(copyId)); ElMessage.success('已带入议程、有效成员和未完成行动项，请设置本次时间') }
+    catch (error: any) { ElMessage.warning(error?.response?.data?.message ?? '无法复制原会议，请检查权限') }
+  }
 
   if (!form.tenantId) {
     await loadContacts()
@@ -213,71 +288,58 @@ onMounted(loadPlatform)
     <div class="page-narrow">
       <header class="page-head">
         <div>
-          <h1>智能纪要</h1>
+          <h1>新建会议</h1>
 
           <p class="page-desc">
-            临时会议立即开始；正式会议可预约时间，参会人员会在开会前收到提醒
+            先填写会议信息，创建后即可记录、上传录音或粘贴原文。
           </p>
         </div>
       </header>
 
       <div class="modes sheet">
-        <!-- 临时会议 -->
-        <section class="mode">
-          <div class="mode-head">
-            <span class="mode-t">临时会议</span>
-            <span class="mode-k">现在开始</span>
-          </div>
-
-          <p class="prose mode-desc">
-            现在就开会。点开始后直接进入实时转写与录音，边开会边记录，结束后一键生成纪要。
-          </p>
-
-          <ul class="mode-points">
-            <li>实时语音转写，可暂停／继续</li>
-            <li>同步录音，会后可回听</li>
-            <li>散会即出摘要、决策与待办</li>
-          </ul>
-
-          <el-button type="primary" size="large" class="mode-action" @click="startInstant">
-            开始临时会议
-          </el-button>
-        </section>
-
-        <!-- 正式会议 -->
         <section class="mode mode-form">
-          <div class="mode-head">
-            <span class="mode-t">正式会议</span>
-            <span class="mode-k">预约</span>
-          </div>
-
-          <p class="mode-desc text">
-            预约开会时间并指定参会人员。距离开会不足 20 分钟时，
-            参会人员（含负责人）会在收件箱收到提醒。
-          </p>
-
           <el-form label-position="top" class="mode-fields">
-            <!--
-              只有多个空间时才显示：只有一个还让选是多余的一步。
-              这个选择决定会议归属，也决定谁能看到它。
-            -->
-            <el-form-item v-if="tenants.length > 1" label="保存到">
-              <el-select v-model="form.tenantId" style="width: 100%">
-                <el-option
-                  v-for="item in tenants"
-                  :key="item.id"
-                  :label="tenantLabel(item)"
-                  :value="item.id"
-                />
+            <el-form-item label="所属空间">
+              <el-input :model-value="selectedTenant ? tenantLabel(selectedTenant) : '正在加载空间…'" readonly />
+              <p class="mode-hint">会议将保存到当前空间，可在左侧切换空间后创建。</p>
+            </el-form-item>
+
+            <el-form-item label="常用模板（可选）">
+              <el-select v-model="templateChoice" placeholder="周会、评审或已保存的模板" clearable>
+                <el-option v-for="item in [...builtInTemplates, ...templates]" :key="item.id" :label="item.name" :value="item.id" />
               </el-select>
+              <el-button :disabled="!templateChoice" @click="useTemplate">应用模板</el-button>
+              <el-button v-if="templates.some(item => item.id === templateChoice)" link @click="removeTemplate">删除模板</el-button>
+            </el-form-item>
+            <el-form-item label="粘贴会议邀请（可选）">
+              <el-input
+                v-model="form.joinText"
+                type="textarea"
+                :rows="3"
+                resize="none"
+                placeholder="会议号、入会链接，或直接粘贴微信里的整段邀请"
+                maxlength="1000"
+              />
+
+              <p class="mode-hint platform-hint">
+                可识别会议号、链接，以及明确标注的主题和日期时间；没有链接也可创建，手动填写的内容不会被覆盖
+              </p>
+              <p v-if="invitationHint" class="mode-hint">{{ invitationHint }}</p>
             </el-form-item>
 
-            <el-form-item label="会议主题">
-              <el-input v-model="form.title" maxlength="200" placeholder="不填则使用「未命名会议」" />
+            <el-form-item label="会议主题" required>
+              <el-input v-model="form.title" maxlength="200" placeholder="例如：产品需求评审会" />
             </el-form-item>
 
+            <el-form-item label="会议议程">
+              <el-input v-model="form.agenda" type="textarea" :rows="4" maxlength="10000" placeholder="准备讨论的议题、需要提前阅读的资料和待跟进事项" />
+            </el-form-item>
             <el-form-item label="开会时间">
-              <el-date-picker v-model="form.scheduledAt" type="datetime" placeholder="选择开会时间"
+              <el-radio-group v-model="form.timing" class="time-options">
+                <el-radio value="now">现在开始</el-radio>
+                <el-radio value="scheduled">预约时间</el-radio>
+              </el-radio-group>
+              <el-date-picker v-if="form.timing === 'scheduled'" v-model="form.scheduledAt" type="datetime" placeholder="选择开会时间"
                 format="YYYY-MM-DD HH:mm" :disabled-date="(d: Date) => d.getTime() < Date.now() - 86400000"
                 style="width: 100%" />
             </el-form-item>
@@ -312,179 +374,40 @@ onMounted(loadPlatform)
               只留一个输入框 —— 微信里复制的邀请是整段文本，让人自己
               拆成「会议号」和「链接」两栏填，是把解析工作推给用户。
             -->
-            <el-form-item label="腾讯会议号 / 入会链接（可选）">
-              <el-input
-                v-model="form.joinText"
-                type="textarea"
-                :rows="2"
-                resize="none"
-                placeholder="会议号、入会链接，或直接粘贴微信里的整段邀请"
-                maxlength="1000"
-              />
 
-              <p class="mode-hint platform-hint">
-                填了之后会议详情里会有一键入会；整段邀请也能直接识别出会议号和链接
-              </p>
+            <el-form-item label="录音或逐字稿（可选）">
+              <el-upload drag multiple :auto-upload="false" :show-file-list="false" :on-change="addSource" :disabled="submitting" accept=".mp3,.wav,.m4a,.aac,.flac,.ogg,.amr,.mp4,.mov,.mkv,.webm,.m4v,.txt,.md,.docx,.srt,.vtt">
+                拖入资料或点击选择，创建会议后自动上传
+              </el-upload>
+              <div v-for="(file,index) in selectedFiles" :key="index" class="selected-file">{{ file.name }} <el-button link :disabled="submitting" @click="selectedFiles.splice(index,1)">移除</el-button></div>
+            </el-form-item>
+            <el-form-item label="保存为我的模板（可选）">
+              <el-input v-model="templateName" maxlength="80" placeholder="模板名称" />
+              <el-button @click="saveTemplate">保存议程与参会人</el-button>
+              <p class="mode-hint">模板不包含录音、纪要、旧会议时间或入会链接。</p>
             </el-form-item>
           </el-form>
 
           <el-button type="primary" size="large" class="mode-action" :loading="submitting" :disabled="!canSubmit"
             @click="submit">
-            创建正式会议
+            创建会议
           </el-button>
 
           <p class="mode-hint">
-            创建后可到会议详情继续补充成员或调整负责人
+            录音、原文、纪要和行动项都保存在这场会议中
           </p>
         </section>
       </div>
 
-      <section class="upload-entry">
-        <div class="upload-copy">
-          <div class="upload-t">已有录音？上传转写</div>
-          <p class="upload-d">
-            把手机录音或会议软件的录制文件传上来，服务端转成文字，再一键生成摘要、决策与待办。
-          </p>
-        </div>
-
-        <el-button @click="router.push('/minutes/upload')">上传录音</el-button>
-      </section>
     </div>
   </div>
 </template>
 
 <style scoped>
-.upload-entry {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 20px;
-  margin-top: 18px;
-  padding: 18px 22px;
-  border: 1px solid var(--rule);
-  background: var(--paper);
-  flex-wrap: wrap;
-}
-
-.upload-t {
-  font-size: 14px;
-  color: var(--ink);
-}
-
-.upload-d {
-  margin: 6px 0 0;
-  font-size: 12.5px;
-  line-height: 1.8;
-  color: var(--ink-2);
-}
-
-.modes {
-  display: grid;
-  grid-template-columns: minmax(0, 0.82fr) minmax(0, 1.18fr);
-  align-items: stretch;
-}
-
-.mode {
-  display: flex;
-  flex-direction: column;
-  padding: 28px 30px 30px;
-}
-
-.mode-form {
-  border-left: 1px solid var(--rule);
-  background: var(--paper);
-}
-
-.mode-head {
-  display: flex;
-  align-items: baseline;
-  gap: 12px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--rule);
-}
-
-.mode-t {
-  font-family: var(--song);
-  font-size: 18px;
-  font-weight: 700;
-  letter-spacing: 0.1em;
-}
-
-.mode-k {
-  margin-left: auto;
-  font-size: 11px;
-  letter-spacing: 0.06em;
-  color: var(--ink-3);
-}
-
-.mode-desc {
-  margin-top: 16px;
-}
-
-.mode-points {
-  margin: 18px 0 0;
-  padding: 0;
-  list-style: none;
-
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-
-  font-size: 12.5px;
-  color: var(--ink-2);
-}
-
-.mode-points li {
-  display: flex;
-  gap: 9px;
-  align-items: baseline;
-}
-
-.mode-points li::before {
-  content: "—";
-  color: var(--rule);
-  flex-shrink: 0;
-}
-
-.mode-fields {
-  margin-top: 18px;
-}
-
-.mode-action {
-  margin-top: auto;
-  width: 100%;
-  height: 40px;
-}
-
-.mode-hint {
-  margin-top: 10px;
-  font-size: 11.5px;
-  color: var(--ink-3);
-  text-align: center;
-}
-
-@media (max-width: 900px) {
-  .modes {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .mode-form {
-    border-left: none;
-    border-top: 1px solid var(--rule);
-  }
-
-  .mode-action {
-    margin-top: 18px;
-  }
-}
-
-@media (max-width: 640px) {
-  .page {
-    padding: 22px 14px 48px;
-  }
-
-  .mode {
-    padding: 22px 18px 24px;
-  }
-}
+.modes { max-width: 720px; margin: 0 auto; }
+.mode { padding: 26px 30px; }
+.mode-action { width: 100%; margin-top: 8px; }
+.mode-hint { margin: 8px 0 0; font-size: 12px; color: var(--ink-3); line-height: 1.7; }
+.time-options { width: 100%; margin-bottom: 8px; }
+@media (max-width: 640px) { .mode { padding: 20px; } }
 </style>

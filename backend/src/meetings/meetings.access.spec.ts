@@ -51,7 +51,9 @@ const user = (
   const tenantId = opts.tenantId ?? COMPANY_A;
   const tenantType = opts.tenantType ?? 'COMPANY';
   const tenantRole =
-    opts.tenantRole === undefined ? ('MEMBER' as TenantRoleName) : opts.tenantRole;
+    opts.tenantRole === undefined
+      ? ('MEMBER' as TenantRoleName)
+      : opts.tenantRole;
 
   return {
     id,
@@ -78,6 +80,7 @@ const buildPrisma = (params: {
     /** 会议归属的空间；默认与 user() 的默认空间一致，即"同租户" */
     tenantId?: string;
     tenantType?: 'COMPANY' | 'PERSONAL';
+    tenantStatus?: 'ACTIVE' | 'SUSPENDED';
   } | null;
   member?: boolean;
   share?: 'READ' | 'EDIT' | null;
@@ -90,7 +93,10 @@ const buildPrisma = (params: {
           ownerId: params.meeting?.ownerId ?? 100,
           audioOpen: params.meeting?.audioOpen ?? false,
           tenantId: params.meeting?.tenantId ?? COMPANY_A,
-          tenant: { type: params.meeting?.tenantType ?? 'COMPANY' },
+          tenant: {
+            type: params.meeting?.tenantType ?? 'COMPANY',
+            status: params.meeting?.tenantStatus ?? 'ACTIVE',
+          },
           leaders: (params.meeting?.leaderIds ?? []).map((userId) => ({
             userId,
           })),
@@ -99,26 +105,40 @@ const buildPrisma = (params: {
   return {
     meeting: { findUnique: jest.fn().mockResolvedValue(meeting) },
     meetingMember: {
-      findUnique: jest
-        .fn()
-        .mockResolvedValue(params.member ? { id: 1 } : null),
+      findUnique: jest.fn().mockResolvedValue(params.member ? { id: 1 } : null),
     },
     meetingShare: {
       findUnique: jest
         .fn()
-        .mockResolvedValue(
-          params.share ? { permission: params.share } : null,
-        ),
+        .mockResolvedValue(params.share ? { permission: params.share } : null),
     },
   } as unknown as PrismaService;
 };
+
+it('停用空间的个人共享也不能绕过空间状态检查', async () => {
+  const prisma = buildPrisma({
+    meeting: {
+      ownerId: 100,
+      tenantId: PERSONAL,
+      tenantType: 'PERSONAL',
+      tenantStatus: 'SUSPENDED',
+    },
+    share: 'READ',
+  });
+  await expect(resolveMeetingAccess(prisma, user(2), 1)).resolves.toBeNull();
+});
 
 describe('computeMeetingCapabilities', () => {
   const caps = (
     access: Parameters<typeof computeMeetingCapabilities>[0]['access'],
     u: AuthenticatedUser,
     audioOpen = false,
-  ) => computeMeetingCapabilities({ user: u, access, audioOpen });
+  ) =>
+    computeMeetingCapabilities({
+      resourceTenantRole: u.tenantRole,
+      access,
+      audioOpen,
+    });
 
   it('创建者：全能，且录音关着也能听', () => {
     const c = caps('owner', user(1), false);
@@ -190,6 +210,68 @@ describe('computeMeetingCapabilities', () => {
 });
 
 describe('resolveMeetingAccess', () => {
+  it('切换到个人 OWNER 空间不会提升企业只读共享的权限', async () => {
+    const member = user(2);
+    member.memberships.push({
+      tenantId: PERSONAL,
+      role: 'OWNER',
+      type: 'PERSONAL',
+    });
+    const switched = {
+      ...member,
+      activeTenantId: PERSONAL,
+      tenantRole: 'OWNER' as const,
+      tenantType: 'PERSONAL' as const,
+    };
+    const prisma = buildPrisma({ share: 'READ' });
+    const before = await resolveMeetingAccess(prisma, member, 1);
+    const after = await resolveMeetingAccess(prisma, switched, 1);
+    expect(after?.capabilities).toEqual(before?.capabilities);
+    expect(after?.capabilities).toMatchObject({
+      canEdit: false,
+      canEditTodos: false,
+      canDelete: false,
+      canShare: false,
+      canManageMembers: false,
+    });
+    await expect(assertCanWrite(prisma, switched, 1)).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+    await expect(assertCanOwn(prisma, switched, 1)).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+  });
+
+  it('个人会议受邀者不能借用自己所在企业的管理员角色', async () => {
+    const prisma = buildPrisma({
+      meeting: { ownerId: 100, tenantId: PERSONAL, tenantType: 'PERSONAL' },
+      share: 'READ',
+    });
+    const result = await resolveMeetingAccess(
+      prisma,
+      user(2, 'USER', { tenantRole: 'ADMIN' }),
+      1,
+    );
+    expect(result?.capabilities).toMatchObject({
+      canRead: true,
+      canEdit: false,
+      canDelete: false,
+      canShare: false,
+    });
+  });
+
+  it('浏览个人空间时仍使用企业中的真实管理员角色', async () => {
+    const admin = user(2, 'USER', { tenantRole: 'ADMIN' });
+    admin.activeTenantId = PERSONAL;
+    admin.tenantRole = 'MEMBER';
+    const result = await resolveMeetingAccess(buildPrisma({}), admin, 1);
+    expect(result?.capabilities).toMatchObject({
+      canEdit: true,
+      canDelete: true,
+      canShare: true,
+    });
+  });
+
   it('会议不存在时返回 null（不区分「不存在」和「无权限」）', async () => {
     const prisma = buildPrisma({ meeting: null });
 
@@ -356,7 +438,7 @@ describe('权限断言', () => {
         user(9, 'USER', { tenantRole: 'ADMIN' }),
         1,
       ),
-    ).resolves.toEqual({ ownerId: 100 });
+    ).resolves.toMatchObject({ ownerId: 100 });
 
     await expect(
       assertCanOwn(

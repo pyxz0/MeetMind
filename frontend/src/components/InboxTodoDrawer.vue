@@ -28,7 +28,6 @@ import {
   type TodoSubmissionRecord
 } from '../api/meeting'
 import { listContacts, type Contact } from '../api/auth'
-import { authStore } from '../stores/auth'
 
 const props = defineProps<{
   modelValue: boolean
@@ -90,7 +89,7 @@ const canReview = computed(
   () => pendingSubmission.value !== null && todo.value?.canReview === true
 )
 const canWithdraw = computed(() => todo.value?.canWithdraw === true)
-const canAdjust = computed(() => meeting.value?.canEditTodos === true)
+const canAdjust = computed(() => meeting.value?.canEdit === true)
 /** 勾选验收要点要会议编辑权限，验收人本身不一定有 */
 const canTickChecklist = computed(() => meeting.value?.canEditTodos === true)
 
@@ -99,33 +98,10 @@ const checklistDone = computed(
   () => checklist.value.filter((item) => item.done).length
 )
 
-const meId = computed(() => authStore.user?.id ?? null)
-
-/**
- * 能不能催负责人：待办还没交，而我是验收人或会议负责人。
- * 还没交付的时候催「验收」没有意义，所以只留催负责人这一侧。
- */
-const canNudgeAssignee = computed(() => {
-  const item = todo.value
-
-  if (!item) return false
-  if (item.status !== 'OPEN' && item.status !== 'IN_PROGRESS') return false
-  if (!item.assigneeUserId || item.assigneeUserId === meId.value) return false
-
-  return item.reviewerId === meId.value || meeting.value?.canEditTodos === true
-})
-
-/** 能不能催验收人：我交了，还压着没人验 */
-const canNudgeReviewer = computed(() => {
-  const item = todo.value
-
-  return (
-    !!item &&
-    item.status === 'SUBMITTED' &&
-    item.assigneeUserId !== null &&
-    item.assigneeUserId === meId.value
-  )
-})
+/** 催办权限使用资源接口返回的能力，不由当前空间角色推断。 */
+const canNudgeAssignee = computed(() => todo.value?.canNudgeAssignee === true)
+const canNudgeReviewer = computed(() => todo.value?.canNudgeReviewer === true)
+const canComplete = computed(() => todo.value?.canChangeStatus === true && todo.value.status !== 'SUBMITTED' && todo.value.status !== 'COMPLETED')
 
 const statusText = (status?: string) => {
   switch (status) {
@@ -273,12 +249,14 @@ const loadContacts = async () => {
 }
 
 const openSubmit = () => {
+  if (!canSubmit.value) return
   mode.value = 'submit'
   submitNote.value = ''
   submitFiles.value = []
 }
 
 const openReject = () => {
+  if (!canReview.value) return
   mode.value = 'reject'
   rejectReason.value = ''
 }
@@ -289,7 +267,7 @@ const backToView = () => {
 
 /** 提交交付（被打回后重新提交也走这里，后端会递增 attemptNo） */
 const handleSubmit = async () => {
-  if (!todo.value?.id || submitting.value) return
+  if (!todo.value?.id || !canSubmit.value || submitting.value) return
 
   submitting.value = true
 
@@ -338,7 +316,7 @@ const handleSubmit = async () => {
 const handleAccept = async () => {
   const submission = pendingSubmission.value
 
-  if (!submission || submitting.value) return
+  if (!submission || !canReview.value || submitting.value) return
 
   const unchecked = checklist.value.length - checklistDone.value
 
@@ -378,7 +356,7 @@ const handleAccept = async () => {
 const handleReject = async () => {
   const submission = pendingSubmission.value
 
-  if (!submission || submitting.value) return
+  if (!submission || !canReview.value || submitting.value) return
 
   const text = rejectReason.value.trim()
 
@@ -406,7 +384,7 @@ const handleReject = async () => {
 const handleWithdraw = async () => {
   const submission = pendingSubmission.value
 
-  if (!submission) return
+  if (!submission || !canWithdraw.value || submitting.value) return
 
   try {
     await ElMessageBox.confirm('撤回后回到进行中，需要重新提交。', '撤回交付', {
@@ -452,7 +430,7 @@ const handleToggleCheck = async (itemId: number, done: boolean) => {
 
 /** 改期 / 改派：只有会议写权限的人能改，后端还会再校一次 */
 const handleSaveAdjust = async () => {
-  if (!todo.value?.id || adjustSaving.value) return
+  if (!todo.value?.id || !canAdjust.value || adjustSaving.value) return
 
   const payload: {
     assigneeUserId?: number | null
@@ -497,7 +475,7 @@ const handleSaveAdjust = async () => {
 
 /** 负责人在抽屉里直接标记完成（有验收人时等同代替验收，后端会留审计） */
 const handleComplete = async () => {
-  if (!todo.value?.id || submitting.value) return
+  if (!todo.value?.id || !canComplete.value || submitting.value) return
 
   try {
     await ElMessageBox.confirm(
@@ -535,6 +513,7 @@ const handleComplete = async () => {
  */
 const handleNudge = async (to: 'assignee' | 'reviewer') => {
   if (!todo.value?.id || submitting.value) return
+  if (!(to === 'assignee' ? canNudgeAssignee.value : canNudgeReviewer.value)) return
 
   const targetName =
     to === 'assignee'
@@ -622,7 +601,7 @@ const goMeeting = () => {
 
           <ul class="checklist">
             <li v-for="item in checklist" :key="item.id" class="check-item">
-              <el-checkbox :model-value="item.done" :disabled="!canTickChecklist"
+              <el-checkbox :model-value="item.done" :disabled="!canTickChecklist" :title="canTickChecklist ? undefined : '没有勾选验收要点的权限'"
                 @change="(value: boolean) => handleToggleCheck(item.id, value)">
                 <span :class="{ 'check-done': item.done }">{{ item.content }}</span>
               </el-checkbox>
@@ -674,7 +653,7 @@ const goMeeting = () => {
         </section>
 
         <!-- 提交表单 -->
-        <section v-if="mode === 'submit'" class="block form-block">
+        <section v-if="mode === 'submit' && canSubmit" class="block form-block">
           <div class="block-head">
             <span class="block-title">{{ latestSubmission?.status === 'REJECTED' ? '重新提交' : '提交交付' }}</span>
             <el-button link size="small" @click="backToView">返回</el-button>
@@ -699,7 +678,7 @@ const goMeeting = () => {
         </section>
 
         <!-- 打回表单 -->
-        <section v-if="mode === 'reject'" class="block form-block">
+        <section v-if="mode === 'reject' && canReview" class="block form-block">
           <div class="block-head">
             <span class="block-title">打回</span>
             <el-button link size="small" @click="backToView">返回</el-button>
@@ -778,7 +757,7 @@ const goMeeting = () => {
               标记完成用后端给的 canChangeStatus：只有验收人、会议负责人或超管有这权力。
               不能靠「没有别的按钮」来推断 —— 普通成员看得见这条待办，但改不了状态。
             -->
-            <el-button v-if="todo.canChangeStatus && !canReview && todo.status !== 'COMPLETED'" :loading="submitting"
+            <el-button v-if="canComplete && !canReview" :loading="submitting"
               @click="handleComplete">
               标记完成
             </el-button>

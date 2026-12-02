@@ -1,5 +1,6 @@
 import {
   CanActivate,
+  BadRequestException,
   ExecutionContext,
   ForbiddenException,
   Injectable,
@@ -12,6 +13,7 @@ import {
   IS_PUBLIC_KEY,
   PERMISSIONS_KEY,
   ROLES_KEY,
+  TENANT_CONTEXT_KEY,
   type AuthenticatedUser,
 } from './auth.decorators';
 import {
@@ -99,7 +101,7 @@ export class JwtAuthGuard implements CanActivate {
           select: {
             tenantId: true,
             role: true,
-            tenant: { select: { type: true } },
+            tenant: { select: { type: true, status: true } },
           },
         },
       },
@@ -121,15 +123,21 @@ export class JwtAuthGuard implements CanActivate {
       throw new UnauthorizedException('登录状态已失效，请重新登录');
     }
 
-    const memberships = user.memberships.map((m) => ({
+    const memberships = user.memberships.filter((m) => m.tenant.status === 'ACTIVE').map((m) => ({
       tenantId: m.tenantId,
       role: m.role as TenantRoleName,
       type: m.tenant.type as TenantTypeName,
     }));
 
+    const requestedTenant = request.headers?.['x-tenant-id'];
+    const requiresTenant = this.reflector.getAllAndOverride<boolean>(TENANT_CONTEXT_KEY, [context.getHandler(), context.getClass()]);
+    if (requestedTenant !== undefined && (typeof requestedTenant !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestedTenant))) {
+      throw new BadRequestException('空间标识无效');
+    }
+    if (requiresTenant && !requestedTenant) throw new BadRequestException('请选择请求空间');
     const activeMembership = memberships.find(
-      (m) => m.tenantId === user.activeTenantId,
-    );
+      (m) => m.tenantId === (requestedTenant ?? user.activeTenantId),
+    ) ?? (!requestedTenant && !requiresTenant ? memberships.find((m) => m.type === 'PERSONAL') : undefined);
 
     /**
      * 当前空间必须仍然属于他。出现这种情况只有两种可能：
@@ -139,7 +147,7 @@ export class JwtAuthGuard implements CanActivate {
      * 比直接要求重新登录更糟。
      */
     if (!activeMembership) {
-      throw new UnauthorizedException('你已不在当前空间，请重新登录');
+      throw new ForbiddenException({ code: 'TENANT_ACCESS_REVOKED', message: '当前空间不可用，请切换到仍可访问的空间' });
     }
 
     const currentUser: AuthenticatedUser = {
@@ -148,7 +156,7 @@ export class JwtAuthGuard implements CanActivate {
       name: user.name,
       role: user.role as AppRole,
       isActive: user.isActive,
-      activeTenantId: user.activeTenantId,
+      activeTenantId: activeMembership.tenantId,
       tenantRole: activeMembership.role,
       tenantType: activeMembership.type,
       memberships,
@@ -216,7 +224,7 @@ export class JwtAuthGuard implements CanActivate {
 
     const isAudioStream =
       request.method === 'GET' &&
-      /^\/meetings\/\d+\/audio$/.test(path);
+      /^(\/meetings\/\d+\/audio|\/asr\/jobs\/\d+\/audio)$/.test(path);
 
     if (isAudioStream) {
       const queryToken = request.query?.token;

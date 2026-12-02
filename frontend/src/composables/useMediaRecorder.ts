@@ -1,333 +1,212 @@
-import { ElMessage } from 'element-plus'
 import { ref, shallowRef } from 'vue'
 import { uploadMeetingAudio } from '../api/meeting'
+import { saveRecordingDraft, readRecordingBlob, deleteRecordingDraft, type RecordingDraft, type RecordingScope } from '../utils/recordingDraft'
 
-/**
- * 会议音频录制（MediaRecorder）。
- *
- * 与语音转写相互独立：麦克风不可用时只降级为「没有音频」，
- * 转写照常进行，因此所有失败路径都返回 null 而不抛错。
- */
-export const useMediaRecorder = () => {
-  /** 当前浏览器是否具备音频录制能力 */
-  const audioSupported =
-    typeof window !== 'undefined' &&
-    typeof MediaRecorder !== 'undefined' &&
-    !!navigator.mediaDevices?.getUserMedia
-
-  /** 本次会议是否真的在录音；麦克风不可用时为 false，但仍可继续转写 */
+/** Recording does not depend on speech recognition. Each chunk is persisted before upload. */
+export const useMediaRecorder = (options: {
+  scope: () => RecordingScope
+  content: () => string
+  duration: () => number
+  onInterrupted: () => void
+}) => {
+  const audioSupported = typeof MediaRecorder !== 'undefined' && !!navigator.mediaDevices?.getUserMedia
   const isAudioRecording = ref(false)
-
-  /** 麦克风授权失败时置位，用于提示用户只有文字没有录音 */
   const audioBlocked = ref(false)
-
-  /** 会议结束后暂存录音，等待拿到会议 ID 后上传 */
   const pendingAudioBlob = shallowRef<Blob | null>(null)
-
-  /** 与暂存录音对应的时长（秒），上传时一并写入数据库 */
-  let pendingAudioDuration = 0
-
-  let mediaRecorder: MediaRecorder | null = null
-
-  /** 麦克风音轨，停止后必须显式关闭，否则浏览器会一直显示录音中 */
-  let microphoneStream: MediaStream | null = null
-
-  let recordedChunks: Blob[] = []
-
-  /** 实际使用的录音容器类型，如 audio/webm;codecs=opus */
-  let recordedMimeType = ''
-
-  /**
-   * 依次尝试的录音容器。
-   *
-   * 各浏览器支持情况不同：Chrome/Edge 用 webm(opus)，
-   * Safari 用 mp4，Firefox 用 ogg。isTypeSupported 返回 false
-   * 时继续尝试下一个。
-   */
-  const AUDIO_MIME_CANDIDATES = [
-    'audio/webm;codecs=opus',
-    'audio/webm',
-    'audio/mp4',
-    'audio/ogg;codecs=opus',
-  ]
-
-  const pickAudioMimeType = () => {
-    if (typeof MediaRecorder?.isTypeSupported !== 'function') {
-      return ''
-    }
-
-    return (
-      AUDIO_MIME_CANDIDATES.find((type) =>
-        MediaRecorder.isTypeSupported(type)
-      ) || ''
-    )
+  const storageWarning = ref('')
+  const audioLevel = ref(0)
+  const meetingAudioLevel = ref(0)
+  const captureError = ref('')
+  const onlineSupported = !!navigator.mediaDevices?.getDisplayMedia && typeof AudioContext !== 'undefined'
+  let inputs: MediaStream[] = []
+  let microphone: MediaStream | null = null
+  let meetingAudio: MediaStream | null = null
+  const savedLocally = ref(false)
+  let recorder: MediaRecorder | null = null
+  let stream: MediaStream | null = null
+  let chunks: Blob[] = []
+  let bytes = 0
+  let draft: RecordingDraft | null = null
+  let writes: Promise<void> = Promise.resolve()
+  let stopping: Promise<Blob | null> | null = null
+  let context: AudioContext | null = null
+  let meterFrame = 0
+  let epoch = 0
+  let starting = false
+  let disposed = false
+  const stopTracks = (source: MediaStream) => source.getTracks().forEach(track => {
+    track.onended = null
+    try { track.stop() } catch { /* Continue releasing the remaining devices. */ }
+  })
+  const enqueue = (chunk?: { index: number; blob: Blob }) => {
+    if (!draft) return
+    const snapshot = { ...draft, content: options.content(), durationSec: options.duration(), updatedAt: Date.now() }
+    draft = snapshot
+    writes = writes.then(() => saveRecordingDraft(snapshot, chunk)).then(() => { if (!storageWarning.value) savedLocally.value = true }).catch(() => {
+      savedLocally.value = false
+      storageWarning.value = '本机暂存不可用或空间不足，请尽快停止并保存录音，避免关闭页面。'
+    })
   }
-
-  /** 释放麦克风、丢弃已录内容。 */
   const release = () => {
-    microphoneStream?.getTracks().forEach((track) => track.stop())
-    microphoneStream = null
-
-    mediaRecorder = null
-    recordedChunks = []
+    epoch++
+    cancelAnimationFrame(meterFrame)
+    void context?.close().catch(() => undefined)
+    context = null
+    for (const source of [...inputs, ...(stream ? [stream] : [])]) stopTracks(source)
+    inputs = []; microphone = null; meetingAudio = null
+    stream = null
     isAudioRecording.value = false
+    audioLevel.value = 0; meetingAudioLevel.value = 0
   }
-
-  /**
-   * 开始录音。
-   *
-   * 返回是否成功进入录音状态；失败不阻断转写，只是这场会议没有音频。
-   */
-  const start = async () => {
-    if (!audioSupported) {
-      return false
+  const start = async (mode: 'microphone' | 'online' = 'microphone') => {
+    if (!audioSupported || starting || disposed || recorder || pendingAudioBlob.value) return false
+    starting = true
+    const attempt = ++epoch
+    const ensureCurrent = () => {
+      if (disposed || attempt !== epoch) throw new DOMException('录音已取消', 'AbortError')
     }
-
+    const acceptSource = (source: MediaStream) => {
+      try { ensureCurrent() } catch (error) { stopTracks(source); throw error }
+      inputs.push(source)
+      return source
+    }
+    captureError.value = ''
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          // 会议场景下抑制回声与环境噪声，人声更清楚。
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      })
-
-      microphoneStream = stream
-      recordedChunks = []
-      recordedMimeType = pickAudioMimeType()
-
-      mediaRecorder = recordedMimeType
-        ? new MediaRecorder(stream, { mimeType: recordedMimeType })
-        : new MediaRecorder(stream)
-
-      // 用 recorder 实际生效的类型，它可能与我们请求的不同。
-      recordedMimeType =
-        mediaRecorder.mimeType || recordedMimeType || 'audio/webm'
-
-      mediaRecorder.ondataavailable = (event) => {
-        if (event.data && event.data.size > 0) {
-          recordedChunks.push(event.data)
-        }
+      let display: MediaStream | null = null
+      if (mode === 'online') {
+        if (!onlineSupported) throw new Error('当前浏览器不支持会议声音采集，请使用支持共享音频的桌面浏览器，或会后上传录音')
+        // Request display capture inside the initiating user gesture; permissions are never cached.
+        display = acceptSource(await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true }))
+        if (!display.getAudioTracks().length) throw new Error('没有取得会议音轨，请重新选择共享来源并勾选“共享音频”；也可改为现场会议录音')
+        meetingAudio = new MediaStream(display.getAudioTracks())
       }
-
-      /**
-       * 每秒切一个分片。
-       *
-       * 默认是停止时才吐一次数据，长时间会议会把整段音频
-       * 攒在内存里；分片后即使中断也只损失最后一秒。
-       */
-      mediaRecorder.start(1000)
-
-      isAudioRecording.value = true
-      audioBlocked.value = false
-
+      microphone = acceptSource(await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }))
+      if (inputs.some(input => input.getAudioTracks().some(track => track.readyState === 'ended'))) throw new Error('共享音频或麦克风已停止，请重新选择后开始录音')
+      stream = microphone
+      if (meetingAudio) {
+        context = new AudioContext()
+        await context.resume()
+        ensureCurrent()
+        const destination = context.createMediaStreamDestination()
+        for (const input of [microphone, meetingAudio]) {
+          const gain = context.createGain(); gain.gain.value = 0.7
+          context.createMediaStreamSource(input).connect(gain).connect(destination)
+        }
+        stream = destination.stream
+      }
+      inputs.forEach(source => source.getTracks().forEach(track => { track.onended = () => options.onInterrupted() }))
+      const mimeType = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/ogg;codecs=opus'].find(type => MediaRecorder.isTypeSupported(type))
+      recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined)
+      chunks = []; bytes = 0; stopping = null; storageWarning.value = ''; savedLocally.value = false
+      draft = { ...options.scope(), id: crypto.randomUUID(), mimeType: recorder.mimeType, content: options.content(), durationSec: 0, updatedAt: Date.now() }
+      enqueue()
+      recorder.ondataavailable = event => {
+        if (!event.data.size) return
+        chunks.push(event.data); bytes += event.data.size
+        enqueue({ index: chunks.length - 1, blob: event.data })
+        if (bytes >= 190 * 1024 * 1024 && recorder?.state === 'recording') options.onInterrupted()
+      }
+      recorder.onerror = () => options.onInterrupted()
+      stream.getAudioTracks().forEach(track => { track.onended = () => options.onInterrupted() })
+      recorder.start(1000)
+      isAudioRecording.value = true; audioBlocked.value = false
+      try {
+        context ??= new AudioContext()
+        const analyserFor = (input: MediaStream) => {
+          const analyser = context!.createAnalyser(); analyser.fftSize = 256
+          context!.createMediaStreamSource(input).connect(analyser)
+          return { analyser, samples: new Uint8Array(analyser.fftSize) }
+        }
+        const mine = analyserFor(microphone!)
+        const remote = meetingAudio ? analyserFor(meetingAudio) : null
+        const level = (source: ReturnType<typeof analyserFor>) => {
+          source.analyser.getByteTimeDomainData(source.samples)
+          return recorder?.state === 'recording' ? Math.min(100, Math.round(Math.sqrt(source.samples.reduce((sum, v) => sum + ((v - 128) / 128) ** 2, 0) / source.samples.length) * 400)) : 0
+        }
+        const tick = () => {
+          audioLevel.value = level(mine)
+          meetingAudioLevel.value = remote ? level(remote) : 0
+          meterFrame = requestAnimationFrame(tick)
+        }
+        tick()
+      } catch { /* Meter is optional. */ }
       return true
-    } catch (error) {
-      console.error('麦克风录音启动失败：', error)
-
-      isAudioRecording.value = false
-      audioBlocked.value = true
-
+    } catch (error: any) {
+      if (disposed || attempt !== epoch || error?.name === 'AbortError') { release(); return false }
+      captureError.value = error?.name === 'NotAllowedError' ? '未获得录音或共享音频授权，请允许访问后重试' : error?.message || '无法开始录音，请检查设备'
+      release(); audioBlocked.value = true
       return false
-    }
+    } finally { starting = false }
   }
-
-  /** 暂停录音，与转写暂停保持同一时刻，保证音频与文字对得上。 */
-  const pause = () => {
-    if (mediaRecorder?.state === 'recording') {
-      try {
-        mediaRecorder.pause()
-      } catch (error) {
-        console.error('暂停录音失败：', error)
+  const stop = (): Promise<Blob | null> => {
+    if (starting) release()
+    if (stopping) return stopping
+    const current = recorder
+    if (!current) return Promise.resolve(pendingAudioBlob.value)
+    stopping = new Promise<Blob | null>((resolve) => {
+      let finished = false
+      const finish = async () => {
+        if (finished) return
+        finished = true
+        clearTimeout(timeout)
+        pendingAudioBlob.value = chunks.length ? new Blob(chunks, { type: draft?.mimeType || current.mimeType }) : null
+        enqueue()
+        await writes
+        release(); recorder = null; chunks = []
+        resolve(pendingAudioBlob.value)
       }
-    }
-  }
-
-  /** 恢复录音，同样与转写恢复同一时刻。 */
-  const resume = () => {
-    if (mediaRecorder?.state === 'paused') {
-      try {
-        mediaRecorder.resume()
-      } catch (error) {
-        console.error('恢复录音失败：', error)
-      }
-    }
-  }
-
-  /**
-   * 结束录音并收拢成可上传的音频。
-   *
-   * 暂停状态下调 stop() 可能在部分浏览器抛异常，
-   * 因此先 resume 让 recorder 回到 recording 态。
-   */
-  const stop = async (): Promise<Blob | null> => {
-    const recorder = mediaRecorder
-
-    if (!recorder || recorder.state === 'inactive') {
-      isAudioRecording.value = false
-      return null
-    }
-
-    const result = await new Promise<Blob | null>((resolve) => {
-      let settled = false
-
-      const finish = () => {
-        if (settled) {
-          return
-        }
-
-        settled = true
-
-        // 停止后仍挂在 ondataavailable 上的分片要一并收进来。
-        if (recorder.state === 'inactive') {
-          try {
-            const tail = (
-              recorder as unknown as { requestData?: () => void }
-            ).requestData
-
-            if (typeof tail === 'function') {
-              tail.call(recorder)
-            }
-          } catch {
-            // requestData 在 inactive 状态下可能不被允许，忽略即可。
-          }
-        }
-
-        resolve(
-          recordedChunks.length
-            ? new Blob(recordedChunks, {
-              type: recordedMimeType || 'audio/webm',
-            })
-            : null
-        )
-      }
-
-      recorder.onstop = finish
-
-      // 兜底：某些浏览器不触发 onstop，避免整个上传流程卡死。
-      window.setTimeout(finish, 3000)
-
-      try {
-        if (recorder.state === 'paused') {
-          recorder.resume()
-        }
-
-        recorder.stop()
-      } catch (error) {
-        console.error('结束录音失败：', error)
-        finish()
-      }
+      const timeout = window.setTimeout(() => { void finish() }, 5000)
+      current.onstop = () => { void finish() }
+      if (current.state === 'inactive') void finish()
+      else { try { current.stop() } catch { void finish() } }
     })
-
-    // 关掉麦克风，否则标签页会一直显示正在录音。
-    release()
-
-    mediaRecorder = null
-
-    if (!result || result.size === 0) {
-      return null
-    }
-
-    return result
+    return stopping
   }
-
-  /**
-   * 停止录音并在后台把音频暂存起来。
-   *
-   * 调用方（结束会议 / 生成纪要）需要立刻拿到控制权去发起请求，
-   * 因此这里不阻塞，只把结果挂到 pendingAudioBlob 上。
-   *
-   * durationSec 必须在重置计时器之前取好，上传时要用它作为音频时长。
-   */
-  const stopInBackground = (durationSec: number) => {
-    void stop().then((blob) => {
-      if (blob) {
-        pendingAudioBlob.value = blob
-        pendingAudioDuration = durationSec
-      }
-    })
+  const restore = async (previous: RecordingDraft) => {
+    if (disposed || starting || recorder || pendingAudioBlob.value) throw new Error('请先停止并处理当前录音')
+    const scope = options.scope()
+    if (previous.userId !== scope.userId || previous.tenantId !== scope.tenantId || previous.meetingId !== scope.meetingId) throw new Error('录音不属于当前会议')
+    const blob = await readRecordingBlob(previous)
+    if (disposed) throw new DOMException('录音页面已关闭', 'AbortError')
+    if (!blob.size) throw new Error('暂存录音为空，可保留文字或删除此记录')
+    draft = previous; pendingAudioBlob.value = blob; stopping = null; savedLocally.value = true
   }
-
-  /**
-   * 结束录音并等待音频就绪。
-   *
-   * stop() 是用 void 触发的；上传前必须在这里等它真正收拢完成，
-   * 否则会拿到 null。
-   */
-  const finalize = async () => {
-    // 已经收拢过就不重复处理（例如结束后又点了保存草稿）。
-    if (pendingAudioBlob.value) {
-      return pendingAudioBlob.value
-    }
-
-    if (!mediaRecorder) {
-      return null
-    }
-
-    const blob = await stop()
-
-    if (blob) {
-      pendingAudioBlob.value = blob
-    }
-
-    return pendingAudioBlob.value
-  }
-
-  /** 丢掉暂存录音，避免串到下一场会议。 */
-  const clearPending = () => {
-    pendingAudioBlob.value = null
-    pendingAudioDuration = 0
-  }
-
-  /** 清空暂存录音并释放麦克风。 */
-  const reset = () => {
-    clearPending()
-    release()
-  }
-
-  /** 是否还有待上传的录音 */
-  const hasPendingAudio = () => pendingAudioBlob.value !== null
-
-  /**
-   * 把暂存录音上传到指定会议。
-   *
-   * 上传失败只提示，不影响已经生成的纪要 / 草稿。
-   */
-  const upload = async (meetingId: number, successText: string) => {
-    const blob = pendingAudioBlob.value
-
-    if (!blob) {
-      return
-    }
-
+  const clearPending = async () => {
+    const previous = draft
+    draft = null // Prevent a delayed text checkpoint from recreating a deleted draft.
     try {
-      await uploadMeetingAudio(meetingId, blob, pendingAudioDuration)
-
-      pendingAudioBlob.value = null
-
-      ElMessage.success(successText)
-    } catch (error) {
-      console.error('录音上传失败：', error)
-
-      ElMessage.warning('录音上传失败，本次会议未保存音频')
-    }
+      await writes
+      if (previous) await deleteRecordingDraft(previous.id)
+      pendingAudioBlob.value = null; stopping = null; savedLocally.value = false
+    } catch (error) { draft = previous; throw error }
   }
-
+  const upload = async (meetingId: number) => {
+    const blob = await stop()
+    if (!blob) return
+    await uploadMeetingAudio(meetingId, blob, draft?.durationSec ?? options.duration())
+    pendingAudioBlob.value = null; stopping = null
+    try { await clearPending() } catch { storageWarning.value = '录音已上传，本机缓存清理失败，可稍后删除。' }
+  }
+  const download = async () => {
+    const blob = pendingAudioBlob.value ?? await stop()
+    if (!blob) return
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url; link.download = '会议录音-' + options.scope().meetingId + '.' + (blob.type.includes('mp4') ? 'mp4' : blob.type.includes('ogg') ? 'ogg' : 'webm')
+    link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+  const dispose = () => {
+    disposed = true
+    const final = stop()
+    release()
+    return final
+  }
   return {
-    audioSupported,
-    isAudioRecording,
-    audioBlocked,
-    start,
-    pause,
-    resume,
-    stop,
-    stopInBackground,
-    finalize,
-    clearPending,
-    reset,
-    release,
-    hasPendingAudio,
-    upload,
+    audioSupported, onlineSupported, isAudioRecording, audioBlocked, audioLevel, meetingAudioLevel, captureError, storageWarning, savedLocally,
+    start, stop, finalize: stop, release, dispose, restore, download, clearPending, upload,
+    checkpoint: () => enqueue(),
+    pause: () => { if (recorder?.state === 'recording') recorder.pause() },
+    resume: () => { if (recorder?.state === 'paused') recorder.resume() },
+    hasPendingAudio: () => pendingAudioBlob.value !== null,
   }
 }

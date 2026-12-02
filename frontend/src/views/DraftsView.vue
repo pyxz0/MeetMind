@@ -71,6 +71,7 @@ const handleView = (id: number) => {
 const handleRegenerate = async (
   meeting: MeetingRecord
 ) => {
+  if (meeting.canEdit !== true || regeneratingId.value === meeting.id) return
   try {
     await ElMessageBox.confirm(
       '将根据当前保存的会议原文重新生成纪要，是否继续？',
@@ -127,6 +128,7 @@ const handleRegenerate = async (
 const handleDelete = async (
   id: number
 ) => {
+  if (drafts.value.find((meeting) => meeting.id === id)?.canDelete !== true) return
   try {
     await ElMessageBox.confirm(
       '确定删除这条草稿吗？删除后无法恢复。',
@@ -205,7 +207,7 @@ onMounted(loadDrafts)
           <h1>草稿箱</h1>
 
           <p class="page-desc">
-            暂存了原文但还没生成纪要的会议。可以重新生成，也可以删掉。
+            暂存了原文但还没生成纪要的会议，可查看原文和处理进度。
           </p>
         </div>
 
@@ -276,11 +278,11 @@ onMounted(loadDrafts)
                   查看详情
                 </el-button>
 
-                <el-button type="primary" :loading="regeneratingId === meeting.id" @click="handleRegenerate(meeting)">
+                <el-button v-if="meeting.canEdit === true" type="primary" :loading="regeneratingId === meeting.id" @click="handleRegenerate(meeting)">
                   重新生成纪要
                 </el-button>
 
-                <el-button type="danger" plain :disabled="regeneratingId === meeting.id"
+                <el-button v-if="meeting.canDelete === true" type="danger" plain :disabled="regeneratingId === meeting.id"
                   @click="handleDelete(meeting.id)">
                   删除
                 </el-button>

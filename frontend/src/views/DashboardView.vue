@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
+import PieStatistics from '../components/PieStatistics.vue'
 import {
     getMeetingStats,
     getMeetings,
@@ -22,8 +23,7 @@ const router = useRouter()
 /**
  * 「待办完成情况」卡片的展示维度。
  *
- * todos   —— 待办视角：待办整体完成率（环形图）
- * meeting —— 会议视角：正式会议按完成状态的分布（堆叠条形图）
+ * 两个维度都使用互斥分类的饼图，逾期等交叉指标单独展示。
  */
 const completionMode = ref<'todos' | 'meeting'>('todos')
 
@@ -44,7 +44,7 @@ const allFormalMeetingTotal = computed(() => {
 })
 
 /**
- * 会议完成情况的四个分段。
+ * 历史会议的完成状态分布。
  *
  * 颜色与历史会议页的状态色保持一致，便于跨页面对照。
  */
@@ -55,31 +55,112 @@ const meetingCompletionSegments = computed(() => {
         return []
     }
 
+    const segments = [
+        {
+            key: 'IN_PROGRESS',
+            label: '进行中',
+            count: s.inProgressMeetings,
+            color: 'var(--status-live-dot)'
+        },
+        {
+            key: 'COMPLETED',
+            label: '已完成',
+            count: s.completedMeetings,
+            color: 'var(--status-done-dot)'
+        },
+        {
+            key: 'CANCELLED',
+            label: '已取消',
+            count: s.cancelledMeetings,
+            color: 'var(--status-cancel-dot)'
+        }
+    ]
+    const otherCount = Math.max(
+        s.totalMeetings -
+            segments.reduce((sum, segment) => sum + segment.count, 0),
+        0
+    )
+    if (otherCount > 0)
+        segments.push({
+            key: 'OTHER',
+            label: '其他状态',
+            count: otherCount,
+            color: 'var(--status-wait-dot)'
+        })
+    return segments
+})
+
+const meetingStatusSegments = computed(() => [
+    {
+        key: 'NOT_STARTED',
+        label: '未开始（预约）',
+        count: stats.value?.notStartedMeetings ?? 0,
+        color: 'var(--status-wait-dot)'
+    },
+    ...meetingCompletionSegments.value
+])
+
+const todoCompletionSegments = computed(() => {
+    const s = stats.value
+    if (!s) return []
     return [
-        { key: 'IN_PROGRESS', label: '进行中', count: s.inProgressMeetings, color: 'var(--status-live-dot)' },
-        { key: 'COMPLETED', label: '已完成', count: s.completedMeetings, color: 'var(--status-done-dot)' },
-        { key: 'CANCELLED', label: '已取消', count: s.cancelledMeetings, color: 'var(--status-cancel-dot)' },
+        {
+            key: 'COMPLETED',
+            label: '已完成',
+            count: s.completedTodos,
+            color: 'var(--status-done-dot)'
+        },
+        {
+            key: 'SUBMITTED',
+            label: '待验收',
+            count: s.pendingReviewTodos,
+            color: 'var(--status-review-dot)'
+        },
+        {
+            key: 'OTHER',
+            label: '其他待办',
+            count: Math.max(
+                s.totalTodos - s.completedTodos - s.pendingReviewTodos,
+                0
+            ),
+            color: 'var(--status-live-dot)'
+        }
     ]
 })
 
-/**
- * 条形图只渲染数量大于 0 的分段。
- *
- * 若把 0 值分段也渲染成 0 宽度元素，:first-child/:last-child 的圆角
- * 会落在看不见的元素上，导致可见的首尾分段没有圆角。
- */
-const barSegments = computed(() =>
-    meetingCompletionSegments.value.filter(segment => segment.count > 0)
-)
-
-/** 某个分段占全部会议的宽度百分比 */
-const segmentWidth = (count: number) => {
-    if (meetingCompletionTotal.value === 0 || count === 0) {
-        return '0%'
-    }
-
-    return `${(count / meetingCompletionTotal.value) * 100}%`
-}
+/** 负载按未完成与待验收汇总；人数较多时保留前五位，其余汇总。 */
+const workloadSegments = computed(() => {
+    const colors = [
+        'var(--brand)',
+        'var(--status-review-dot)',
+        'var(--status-done-dot)',
+        'var(--status-live-dot)',
+        'var(--brand-violet)'
+    ]
+    const rows = [...workload.value].sort(
+        (a, b) =>
+            b.openCount + b.submittedCount - (a.openCount + a.submittedCount)
+    )
+    const segments = rows.slice(0, 5).map((row, index) => ({
+        key: String(row.userId),
+        label: row.name,
+        count: row.openCount + row.submittedCount,
+        color: colors[index]!
+    }))
+    if (rows.length > 5)
+        segments.push({
+            key: 'others',
+            label: `其他 ${rows.length - 5} 人`,
+            count: rows
+                .slice(5)
+                .reduce(
+                    (sum, row) => sum + row.openCount + row.submittedCount,
+                    0
+                ),
+            color: 'var(--status-wait-dot)'
+        })
+    return segments
+})
 
 /** 会议完成率（不把已取消计入分母，否则取消会议会拉低完成率，口径失真） */
 const meetingCompletionRate = computed(() => {
@@ -103,9 +184,7 @@ const todoCompletionRate = computed(() => {
     }
 
     return Math.round(
-        (stats.value.completedTodos /
-            stats.value.totalTodos) *
-        100
+        (stats.value.completedTodos / stats.value.totalTodos) * 100
     )
 })
 
@@ -118,7 +197,10 @@ const loadStats = async () => {
             getMeetingStats(),
             getMeetings(),
             // 负载只影响一块卡片，失败不该让整页报错
-            getTodoWorkload().catch(() => ({ members: [], scope: 'visible' as const }))
+            getTodoWorkload().catch(() => ({
+                members: [],
+                scope: 'visible' as const
+            }))
         ])
 
         stats.value = statsData
@@ -135,9 +217,7 @@ const loadStats = async () => {
     } catch (error) {
         console.error('Dashboard 数据加载失败：', error)
 
-        ElMessage.error(
-            '数据加载失败，请检查后端服务'
-        )
+        ElMessage.error('数据加载失败，请检查后端服务')
     } finally {
         loading.value = false
     }
@@ -212,7 +292,7 @@ onMounted(loadStats)
                     <h1>数据看板</h1>
 
                     <p class="page-desc">
-                        会议、待办与决策的底账。数字按完成时间统计。
+                        当前空间内你可见的会议与待办，按数量和占比展示。
                     </p>
                 </div>
 
@@ -224,7 +304,6 @@ onMounted(loadStats)
             </header>
 
             <template v-if="stats">
-
                 <!-- 汇总条：五个数字用竖线分开，不做五张卡片 -->
                 <div class="totals sheet">
                     <div class="total">
@@ -241,8 +320,10 @@ onMounted(loadStats)
 
                     <div class="total">
                         <span class="total-k">已完成会议</span>
-                        <span class="total-v">{{ stats.completedMeetings }}</span>
-                        <span class="total-x">已归档</span>
+                        <span class="total-v">{{
+                            stats.completedMeetings
+                        }}</span>
+                        <span class="total-x">标记为已完成</span>
                     </div>
 
                     <div class="total">
@@ -264,30 +345,19 @@ onMounted(loadStats)
                         <div class="block-head">
                             <span class="sec-t">会议状态</span>
 
-                            <span class="sec-x">共 {{ allFormalMeetingTotal }} 场</span>
+                            <span class="sec-x"
+                                >共 {{ allFormalMeetingTotal }} 场</span
+                            >
                         </div>
 
-                        <ul class="status-list">
-                            <li>
-                                <span class="status-name"><i class="m-dot m-dot--wait" /><span class="status-k">未开始（预约）</span></span>
-                                <span class="num status-v">{{ stats.notStartedMeetings }}</span>
-                            </li>
-
-                            <li>
-                                <span class="status-name"><i class="m-dot m-dot--live" /><span class="status-k">进行中</span></span>
-                                <span class="num status-v">{{ stats.inProgressMeetings }}</span>
-                            </li>
-
-                            <li>
-                                <span class="status-name"><i class="m-dot m-dot--done" /><span class="status-k">已完成</span></span>
-                                <span class="num status-v">{{ stats.completedMeetings }}</span>
-                            </li>
-
-                            <li>
-                                <span class="status-name"><i class="m-dot m-dot--cancel" /><span class="status-k">已取消</span></span>
-                                <span class="num status-v">{{ stats.cancelledMeetings }}</span>
-                            </li>
-                        </ul>
+                        <PieStatistics
+                            title="会议状态"
+                            :segments="meetingStatusSegments"
+                            unit="场"
+                        />
+                        <p class="chart-note">
+                            包含未开始的预约会议，不含草稿和生成失败的会议。
+                        </p>
                     </section>
 
                     <!-- 完成情况 -->
@@ -296,131 +366,139 @@ onMounted(loadStats)
                             <span class="sec-t">完成情况</span>
 
                             <!-- 切换统计维度：待办完成情况 / 会议完成情况 -->
-                            <el-segmented v-model="completionMode" size="small" class="block-seg" :options="[
-                                { label: '待办', value: 'todos' },
-                                { label: '会议', value: 'meeting' }
-                            ]" />
+                            <el-segmented
+                                v-model="completionMode"
+                                size="small"
+                                class="block-seg"
+                                :options="[
+                                    { label: '待办', value: 'todos' },
+                                    { label: '会议', value: 'meeting' }
+                                ]"
+                            />
                         </div>
 
                         <!-- 待办完成情况 -->
                         <template v-if="completionMode === 'todos'">
-                            <div class="todo-progress">
-                                <div class="todo-nums">
-                                    <span class="num todo-done">{{ stats.completedTodos }}</span>
-                                    <span class="todo-slash">/</span>
-                                    <span class="num todo-all">{{ stats.totalTodos }}</span>
-                                    <span class="todo-unit">项待办</span>
-                                </div>
-
-                                <div class="completion-bar todo-bar" role="img"
-                                    :aria-label="`待办完成率 ${todoCompletionRate}%`">
-                                    <div class="completion-segment"
-                                        :style="{ width: todoCompletionRate + '%', background: 'var(--brand)' }" />
-                                </div>
-
-                                <p class="gauge-text">
-                                    完成率
-                                    <span class="num">{{ todoCompletionRate }}%</span>
-                                </p>
-
-                                <div class="todo-split">
-                                    <div class="todo-split-item">
-                                        <span>已完成</span>
-                                        <b class="num">{{ stats.completedTodos }}</b>
-                                    </div>
-
-                                    <div v-if="stats.pendingReviewTodos > 0" class="todo-split-item">
-                                        <span>待验收</span>
-                                        <b class="num">{{ stats.pendingReviewTodos }}</b>
-                                    </div>
-
-                                    <div v-if="stats.overdueTodos > 0" class="todo-split-item">
-                                        <span>逾期</span>
-                                        <b class="num overdue-num">{{ stats.overdueTodos }}</b>
-                                    </div>
-
-                                    <div class="todo-split-item">
-                                        <span>待处理</span>
-                                        <b class="num">
-                                            {{ Math.max(stats.totalTodos - stats.completedTodos - stats.pendingReviewTodos, 0) }}
-                                        </b>
-                                    </div>
-                                </div>
-
-                                <p v-if="stats.avgReviewHours !== null || stats.reworkCount > 0" class="todo-extra">
-                                    <template v-if="stats.avgReviewHours !== null">
-                                        平均验收 <span class="num">{{ stats.avgReviewHours }}</span> 小时
-                                    </template>
-
-                                    <template v-if="stats.avgReviewHours !== null && stats.reworkCount > 0"> · </template>
-
-                                    <template v-if="stats.reworkCount > 0">
-                                        返工 <span class="num">{{ stats.reworkCount }}</span> 次
-                                    </template>
-                                </p>
+                            <PieStatistics
+                                title="待办完成情况"
+                                :segments="todoCompletionSegments"
+                            />
+                            <div class="chart-metrics">
+                                <span
+                                    >完成率
+                                    <strong class="num"
+                                        >{{ todoCompletionRate }}%</strong
+                                    ></span
+                                >
+                                <span
+                                    v-if="stats.overdueTodos > 0"
+                                    class="overdue-metric"
+                                    >逾期
+                                    <strong class="num">{{
+                                        stats.overdueTodos
+                                    }}</strong>
+                                    项</span
+                                >
                             </div>
+                            <p class="chart-note">
+                                其他待办含待处理、进行中及已取消；逾期单独计数。
+                            </p>
+                            <p
+                                v-if="
+                                    stats.avgReviewHours !== null ||
+                                    stats.reworkCount > 0
+                                "
+                                class="todo-extra"
+                            >
+                                <template v-if="stats.avgReviewHours !== null">
+                                    平均验收
+                                    <span class="num">{{
+                                        stats.avgReviewHours
+                                    }}</span>
+                                    小时
+                                </template>
+
+                                <template
+                                    v-if="
+                                        stats.avgReviewHours !== null &&
+                                        stats.reworkCount > 0
+                                    "
+                                >
+                                    ·
+                                </template>
+
+                                <template v-if="stats.reworkCount > 0">
+                                    返工
+                                    <span class="num">{{
+                                        stats.reworkCount
+                                    }}</span>
+                                    次
+                                </template>
+                            </p>
                         </template>
 
                         <!-- 会议完成情况 -->
                         <template v-else>
-                            <el-empty v-if="meetingCompletionTotal === 0" description="暂无可统计的会议" />
-
-                            <template v-else>
-                                <div class="completion-chart">
-                                    <div class="completion-bar" role="img"
-                                        :aria-label="`会议完成情况：共 ${meetingCompletionTotal} 场`">
-                                        <div v-for="segment in barSegments" :key="segment.key" class="completion-segment"
-                                            :style="{
-                                                width: segmentWidth(segment.count),
-                                                background: segment.color
-                                            }" :title="`${segment.label} ${segment.count} 场`" />
-                                    </div>
-
-                                    <div class="completion-legend">
-                                        <div v-for="segment in meetingCompletionSegments" :key="segment.key"
-                                            class="legend-item">
-                                            <span class="legend-dot" :style="{ background: segment.color }" />
-
-                                            <span class="legend-label">
-                                                {{ segment.label }}
-                                            </span>
-
-                                            <strong class="legend-value num">
-                                                {{ segment.count }}
-                                            </strong>
-                                        </div>
-                                    </div>
-                                </div>
-
-                                <p class="gauge-text">
-                                    共 {{ meetingCompletionTotal }} 场正式会议，完成率
-                                    <span class="num">{{ meetingCompletionRate }}%</span>
-                                </p>
-                            </template>
+                            <PieStatistics
+                                title="会议完成情况"
+                                :segments="meetingCompletionSegments"
+                                unit="场"
+                            />
+                            <div class="chart-metrics">
+                                <span
+                                    >完成率
+                                    <strong class="num"
+                                        >{{ meetingCompletionRate }}%</strong
+                                    ></span
+                                >
+                            </div>
+                            <p class="chart-note">
+                                按历史会议统计；完成率不计已取消会议，饼图占比包含已取消会议。
+                            </p>
                         </template>
                     </section>
                 </div>
 
                 <!-- 待办负载：活压在谁身上 -->
-                <section v-if="workload.length" class="sheet block">
+                <section v-if="workload.length" class="sheet block workload">
                     <div class="block-head">
                         <span class="sec-t">待办负载</span>
 
                         <span class="sec-x">按负责人 · 仅统计你可见的会议</span>
                     </div>
 
+                    <PieStatistics
+                        class="workload-chart"
+                        title="待办负载分布"
+                        :segments="workloadSegments"
+                    />
+                    <p class="chart-note">
+                        按已分配负责人的未完成与待验收事项统计，完整明细如下。
+                    </p>
                     <ul class="load-list">
-                        <li v-for="person in workload" :key="person.userId" class="load-row">
+                        <li
+                            v-for="person in workload"
+                            :key="person.userId"
+                            class="load-row"
+                        >
                             <span class="load-name">{{ person.name }}</span>
 
                             <span class="load-chips">
-                                <span class="load-chip">进行中 {{ person.openCount }}</span>
+                                <span class="load-chip"
+                                    >进行中 {{ person.openCount }}</span
+                                >
 
-                                <span v-if="person.submittedCount" class="load-chip">
+                                <span
+                                    v-if="person.submittedCount"
+                                    class="load-chip"
+                                >
                                     待验收 {{ person.submittedCount }}
                                 </span>
 
-                                <span v-if="person.overdueCount" class="load-chip load-chip--danger">
+                                <span
+                                    v-if="person.overdueCount"
+                                    class="load-chip load-chip--danger"
+                                >
                                     逾期 {{ person.overdueCount }}
                                 </span>
                             </span>
@@ -430,7 +508,10 @@ onMounted(loadStats)
                                     返工 {{ person.reworkCount }}
                                 </span>
 
-                                <span v-if="person.avgReviewHours !== null" class="num">
+                                <span
+                                    v-if="person.avgReviewHours !== null"
+                                    class="num"
+                                >
                                     验收 {{ person.avgReviewHours }}h
                                 </span>
                             </span>
@@ -443,26 +524,46 @@ onMounted(loadStats)
                     <div class="block-head">
                         <span class="sec-t">最近会议</span>
 
-                        <el-button link class="block-more" @click="router.push('/history')">
+                        <el-button
+                            link
+                            class="block-more"
+                            @click="router.push('/history')"
+                        >
                             查看全部
                         </el-button>
                     </div>
 
-                    <el-empty v-if="!recentMeetings.length" description="暂无会议记录" />
+                    <el-empty
+                        v-if="!recentMeetings.length"
+                        description="暂无会议记录"
+                    />
 
                     <div v-else class="recent-list">
-                        <div v-for="meeting in recentMeetings" :key="meeting.id" class="recent-row"
-                            @click="openMeeting(meeting.id)">
-                            <span class="num recent-date">{{ formatMeetingDate(meeting.createdAt) }}</span>
+                        <div
+                            v-for="meeting in recentMeetings"
+                            :key="meeting.id"
+                            class="recent-row"
+                            @click="openMeeting(meeting.id)"
+                        >
+                            <span class="num recent-date">{{
+                                formatMeetingDate(meeting.createdAt)
+                            }}</span>
 
                             <span class="recent-title">
                                 {{ meeting.title || `会议 #${meeting.id}` }}
                             </span>
 
-                            <span class="m-status" :class="`m-status--${statusKey(meeting.completionStatus)}`">
+                            <span
+                                class="m-status"
+                                :class="`m-status--${statusKey(meeting.completionStatus)}`"
+                            >
                                 <i class="m-status-dot" />
 
-                                {{ getCompletionStatusText(meeting.completionStatus) }}
+                                {{
+                                    getCompletionStatusText(
+                                        meeting.completionStatus
+                                    )
+                                }}
                             </span>
                         </div>
                     </div>
@@ -471,14 +572,15 @@ onMounted(loadStats)
                 <!-- 草稿提醒：有草稿才出现 -->
                 <div v-if="stats.draftMeetings > 0" class="draft-strip">
                     <span>
-                        草稿箱里有 <strong>{{ stats.draftMeetings }}</strong> 条原文还没生成纪要
+                        草稿箱里有
+                        <strong>{{ stats.draftMeetings }}</strong>
+                        条原文还没生成纪要
                     </span>
 
                     <el-button link @click="router.push('/drafts')">
                         去处理
                     </el-button>
                 </div>
-
             </template>
 
             <!-- 无数据 -->
@@ -530,7 +632,7 @@ onMounted(loadStats)
 /* ---------- 两栏 ---------- */
 .two-col {
     display: grid;
-    grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 18px;
     margin-top: 18px;
     align-items: stretch;
@@ -562,176 +664,40 @@ onMounted(loadStats)
     margin-left: auto;
 }
 
-/* 状态：一行一条横线，数字右对齐 */
-.status-list {
-    margin: 0;
-    padding: 0;
-    list-style: none;
-}
-
-.status-list li {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 13px 2px;
-    border-bottom: 1px solid var(--rule-soft);
-}
-
-.status-list li:last-child {
-    border-bottom: none;
-}
-
-.status-name {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-}
-.status-k {
-    font-size: 13px;
-    color: var(--ink-2);
-}
-
-.status-v {
-    font-size: 17px;
-    color: var(--ink);
-}
-
-/* 完成情况：用条，不用仪表盘 */
-.todo-progress {
-    padding: 28px 0 8px;
-}
-
-.todo-nums {
-    display: flex;
-    align-items: baseline;
-    gap: 8px;
-}
-
-.todo-done {
-    font-family: var(--song);
-    font-size: 34px;
-    line-height: 1;
-    color: var(--ink);
-}
-
-.todo-slash {
-    font-size: 15px;
-    color: var(--rule);
-}
-
-.todo-all {
-    font-size: 17px;
-    color: var(--ink-2);
-}
-
-.todo-unit {
-    margin-left: 4px;
-    font-size: 11.5px;
-    color: var(--ink-3);
-}
-
-.todo-bar {
-    height: 10px;
-    margin-top: 18px;
-}
-
-.gauge-text {
-    margin-top: 10px;
-    font-size: 12px;
-    color: var(--ink-2);
-}
-
-/* 已完成 / 待处理：两栏，用竖线分开 */
-.todo-split {
-    display: flex;
-    margin-top: 24px;
-    border-top: 1px solid var(--rule-soft);
-}
-
-.todo-split-item {
-    flex: 1;
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 12px 2px 0;
-    border-left: 1px solid var(--rule-soft);
-    padding-left: 16px;
-}
-
-.todo-split-item:first-child {
-    border-left: none;
-    padding-left: 2px;
-}
-
-.todo-split-item span {
-    font-size: 11.5px;
-    color: var(--ink-3);
-}
-
-.todo-split-item b {
-    font-size: 16px;
-    font-weight: 400;
-    color: var(--ink);
-}
-
-.todo-split-item b.overdue-num {
-    color: #a33;
-}
-
+/* 饼图旁保留明细；完成率和逾期使用独立口径。 */
+.chart-note,
 .todo-extra {
     margin: 12px 0 0;
-    font-size: 11.5px;
+    font-size: 12px;
+    line-height: 1.7;
     color: var(--ink-3);
 }
 
-.gauge-text .num {
-    font-size: 13px;
-    color: var(--ink);
-}
-
-.completion-chart {
-    padding: 26px 0 6px;
-}
-
-.completion-bar {
-    display: flex;
-    height: 14px;
-    width: 100%;
-    overflow: hidden;
-    background: var(--rule-soft);
-    border: 1px solid var(--rule);
-}
-
-.completion-segment {
-    height: 100%;
-}
-
-.completion-legend {
+.chart-metrics {
     display: flex;
     flex-wrap: wrap;
-    gap: 8px 20px;
-    margin-top: 18px;
-}
-
-.legend-item {
-    display: flex;
-    align-items: baseline;
-    gap: 7px;
-    font-size: 12px;
+    gap: 12px 24px;
+    padding-top: 14px;
+    border-top: 1px solid var(--rule-soft);
+    font-size: 13px;
     color: var(--ink-2);
 }
 
-.legend-dot {
-    width: 8px;
-    height: 8px;
-    flex-shrink: 0;
-}
-
-.legend-value {
-    font-size: 12.5px;
+.chart-metrics strong {
     color: var(--ink);
+    font-size: 17px;
+}
+.chart-metrics .overdue-metric,
+.chart-metrics .overdue-metric strong {
+    color: var(--vermilion);
+}
+.workload {
+    margin-top: 18px;
+}
+.workload-chart {
+    width: 100%;
+    max-width: 740px;
+    align-self: center;
 }
 
 /* ---------- 最近会议 ---------- */
@@ -897,6 +863,20 @@ onMounted(loadStats)
 
     .recent-date {
         width: 78px;
+    }
+
+    .block {
+        padding: 16px;
+    }
+    .load-row {
+        flex-wrap: wrap;
+        gap: 8px;
+    }
+    .load-name {
+        width: 72px;
+    }
+    .load-metrics {
+        padding-left: 80px;
     }
 }
 </style>

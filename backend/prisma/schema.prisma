@@ -90,6 +90,16 @@ enum MessageKind {
 ///
 /// 记录"谁在什么时候对什么资源做了什么"。
 /// actor 可空：账号被删除后历史记录仍需保留（外键 SET NULL）。
+/// 历史审计归属修复记录，仅供离线核查，不通过企业审计接口暴露。
+model AuditScopeRepair {
+  auditId          Int      @id @map("audit_id")
+  previousTenantId String?  @map("previous_tenant_id") @db.Uuid
+  resolvedTenantId String?  @map("resolved_tenant_id") @db.Uuid
+  reason           String   @db.Text
+  repairedAt       DateTime @default(now()) @map("repaired_at") @db.Timestamptz()
+  @@map("audit_scope_repairs")
+}
+
 model AuditLog {
   id             Int      @id @default(autoincrement())
   /// 所属租户。
@@ -162,6 +172,7 @@ model Tenant {
 
   memberships Membership[]
   meetings    Meeting[]
+  meetingTemplates MeetingTemplate[]
   /// 把这里当作"当前空间"的用户
   activeUsers User[]         @relation("ActiveTenant")
   invites     TenantInvite[]
@@ -252,6 +263,7 @@ model Friendship {
 /// 该索引带 WHERE 条件，Prisma schema 无法表达，因此不在这里声明 ——
 /// 但请勿手动删除它，否则唯一性只剩应用层保证。
 model User {
+  minutesRevisions MeetingMinutesRevision[]
   id           Int       @id @default(autoincrement())
   /// 手机号，唯一登录标识。
   /// 存 11 位中国大陆手机号（不带 +86 前缀），入库前统一去空格与分隔符。
@@ -313,6 +325,7 @@ model User {
   notices            MeetingNotice[]     @relation("NoticeRecipient")
   /// 该用户发起的 AI 生成任务。
   generations        MeetingGeneration[] @relation("GenerationOwner")
+  meetingTemplates   MeetingTemplate[]
   /// 该用户上传的转写任务。
   asrJobs            AsrJob[]            @relation("AsrJobUser")
   /// 该用户产生的审计日志。
@@ -499,6 +512,13 @@ model MeetingShare {
 
 /// 会议主记录：保存原始文本、生成纪要和创建时间。
 model Meeting {
+  agenda String @default("") @db.Text
+  /// 纪要的人工修订版本，与行动项完成状态互不影响。
+  minutesVersion Int @default(0) @map("minutes_version")
+  minutesConfirmedAt DateTime? @map("minutes_confirmed_at") @db.Timestamptz(3)
+  /// 确认时的姓名快照，账号改名或删除不会改写历史。
+  minutesConfirmedBy String? @map("minutes_confirmed_by") @db.VarChar(80)
+  minutesRevisions MeetingMinutesRevision[]
   /// 数据库自增主键，也是前端详情和删除接口使用的 ID。
   id               Int           @id @default(autoincrement())
   /// 会议显示名称；未提供标题时使用默认名称。
@@ -519,6 +539,7 @@ model Meeting {
   status           MeetingStatus @default(READY)
   /// 带时区的创建时间，映射为数据库的 snake_case 字段名。
   createdAt        DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime      @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
   /// 该会议提取出的关键决策，删除会议时一并删除。
   decisions        Decision[]
   /// 该会议提取出的行动项，删除会议时一并删除。
@@ -575,6 +596,7 @@ model Meeting {
 
   /// 该会议的 AI 生成任务。
   generations MeetingGeneration[]
+  uploads     AsrJob[]
 
   /// 该会议的追问记录（人机问答），随会议删除。
   chatMessages MeetingChatMessage[]
@@ -602,11 +624,46 @@ model Meeting {
   @@index([tenantId, scheduledAt])
   /// 收件箱提醒要按开会时间扫描。
   @@index([scheduledAt])
+  @@index([tenantId, minutesConfirmedAt, status])
   @@map("meetings")
+}
+
+model MeetingTemplate {
+  id String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+  userId Int @map("user_id")
+  name String @db.VarChar(80)
+  title String @db.VarChar(200)
+  agenda String @default("") @db.Text
+  leaderIds Int[] @default([]) @map("leader_ids")
+  memberIds Int[] @default([]) @map("member_ids")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  @@index([tenantId, userId])
+  @@map("meeting_templates")
+}
+
+/// 每次保存与确认都写入完整快照；最初的 AI 结果保留为版本 0。
+model MeetingMinutesRevision {
+  id Int @id @default(autoincrement())
+  meetingId Int @map("meeting_id")
+  version Int
+  kind String @db.VarChar(20)
+  snapshot Json
+  actorId Int? @map("actor_id")
+  actorName String @map("actor_name") @db.VarChar(80)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  meeting Meeting @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+  actor User? @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  @@unique([meetingId, version])
+  @@map("meeting_minutes_revisions")
 }
 
 /// AI 从会议内容中提取的决策条目。
 model Decision {
+  /// 经原文逐字校验的引用：quote / start / end；不是模型置信度。
+  evidence Json?
   id        Int     @id @default(autoincrement())
   /// 所属会议的外键。
   meetingId Int     @map("meeting_id")
@@ -624,6 +681,7 @@ model Decision {
 
 /// AI 从会议内容中提取的待办或行动项。
 model Todo {
+  evidence Json?
   id                 Int        @id @default(autoincrement())
   /// 所属会议的外键。
   meetingId          Int        @map("meeting_id")
@@ -774,6 +832,9 @@ model TodoCheckItem {
 /// 失败的任务也不该污染会议表。
 model AsrJob {
   id             Int      @id @default(autoincrement())
+  /// 新上传归属具体会议；历史独立上传保留为空。
+  meetingId      Int?     @map("meeting_id")
+  meeting        Meeting? @relation(fields: [meetingId], references: [id], onDelete: Cascade)
   /// 所属租户。
   ///
   /// 这一列不是可选的：转写任务详情接口原来只判「不是自己的 + 是管理员」，
@@ -794,6 +855,13 @@ model AsrJob {
   durationSec    Int?     @map("duration_sec")
   /// 服务商侧任务 id（腾讯云 TaskId），用于轮询
   providerTaskId String?  @map("provider_task_id") @db.VarChar(120)
+  /// Browser recording workflow: transcribe, generate a draft and notify its initiator.
+  autoGenerate   Boolean @default(false) @map("auto_generate")
+  sourceAudio    String? @map("source_audio") @db.VarChar(255)
+  sourceKey      String? @map("source_key") @db.VarChar(255)
+  normalizedPath String? @map("normalized_path") @db.VarChar(255)
+  baseContent    String? @map("base_content") @db.Text
+  generationId   Int? @map("generation_id")
   /// 实际使用的转写通道：mock / tencent
   provider       String   @db.VarChar(32)
   error          String?  @db.Text
@@ -805,6 +873,9 @@ model AsrJob {
 
   @@index([userId, createdAt])
   @@index([tenantId, userId])
+  @@index([meetingId])
+  @@unique([meetingId, sourceAudio], map: "asr_jobs_meeting_source_audio_key")
+  @@unique([meetingId, sourceKey], map: "asr_jobs_meeting_source_key_key")
   @@map("asr_jobs")
 }
 
@@ -999,4 +1070,23 @@ model JobRun {
 
   @@index([job, ranAt])
   @@map("job_runs")
+}
+
+/// Durable RTC revocation work. IDs deliberately have no cascading foreign keys:
+/// deleting a user/meeting must not erase the work needed to disconnect its live media.
+model VideoSession {
+  id String @id @default(uuid()) @db.Uuid
+  meetingId Int @map("meeting_id")
+  userId Int @map("user_id")
+  rtcUserId String @unique @map("rtc_user_id") @db.VarChar(64)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  lastSeenAt DateTime @default(now()) @map("last_seen_at") @db.Timestamptz(3)
+  checkedAt DateTime @default(now()) @map("checked_at") @db.Timestamptz(3)
+  ticketExpiresAt DateTime @map("ticket_expires_at") @db.Timestamptz(3)
+  endRequestedAt DateTime? @map("end_requested_at") @db.Timestamptz(3)
+  endedAt DateTime? @map("ended_at") @db.Timestamptz(3)
+  @@index([meetingId, endedAt, endRequestedAt])
+  @@index([userId, createdAt])
+  @@index([endedAt, checkedAt])
+  @@map("video_sessions")
 }

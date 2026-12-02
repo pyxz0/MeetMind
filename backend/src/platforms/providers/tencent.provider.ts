@@ -1,270 +1,110 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import axios, { type AxiosInstance } from 'axios';
 import { buildAuthHeaders } from '../tencent-signature';
-import type {
-  CreatePlatformMeetingInput,
-  MeetingPlatformProvider,
-  PlatformMeeting,
-  PlatformRecording,
-} from '../platform-provider';
+import { TencentTicketService } from '../tencent-ticket.service';
+import type { CreatePlatformMeetingInput, MeetingPlatformProvider, PlatformMeeting, PlatformRecording } from '../platform-provider';
 
-/** 腾讯会议 API 基址 */
-const BASE_URL = 'https://api.meeting.qq.com';
+const asText = (value: unknown): string => typeof value === 'string' ? value : typeof value === 'number' && Number.isFinite(value) ? String(value) : '';
+type Envelope = Record<string, any>;
 
-/**
- * 接口路径。
- *
- * 集中放在这里、标明来源，是因为拿到凭据联调时最可能改的就是它们：
- * 字段名和路径一旦对不上，表现是「签名成功但 400 参数错误」，
- * 分散在方法里很难快速定位。
- *
- * ⚠️ 以下路径按官方文档整理，尚未与真实环境联调过（本项目目前没有凭据）。
- * 联调时请对照 https://meeting.tencent.com/support-doc-detail/ 核对。
- */
-const PATHS = {
-  createMeeting: '/v1/meetings',
-  getMeeting: (meetingId: string) => `/v1/meetings/${meetingId}`,
-  cancelMeeting: (meetingId: string) => `/v1/meetings/${meetingId}/cancel`,
-  listRecords: '/v1/records',
-} as const;
-
-/** 腾讯要求 ISO8601 带时区；统一按 UTC+8 输出，避免服务器时区影响 */
-const toTencentTime = (value: Date): string => {
-  const shifted = new Date(value.getTime() + 8 * 60 * 60 * 1000);
-  const pad = (n: number) => String(n).padStart(2, '0');
-
-  return (
-    `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())}` +
-    `T${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}:${pad(shifted.getUTCSeconds())}+08:00`
-  );
-};
-
-/**
- * 把响应里的 unknown 收窄成字符串。
- *
- * 不能直接 `String(value)`：接口字段是 unknown，万一返回对象，
- * `String({})` 会得到 "[object Object]" 然后被当成会议 ID 存进库，
- * 排查起来非常费劲。只认字符串与有限数字，其它一律当空。
- */
-const asText = (value: unknown): string => {
-  if (typeof value === 'string') {
-    return value;
-  }
-
-  if (typeof value === 'number' && Number.isFinite(value)) {
-    return String(value);
-  }
-
-  return '';
-};
-
-interface TencentEnvelope {
-  error_info?: { error_code?: number; message?: string };
-  [key: string]: unknown;
-}
-
-/**
- * 腾讯会议企业自建应用（AK/SK）。
- *
- * 签名细节见 `tencent-signature.ts`：那里是纯函数、有单测；
- * 这里只负责把签名塞进请求头、把厂商字段映射成统一视图。
- */
+/** Enterprise application API; wire formats follow Tencent's server API documentation. */
 @Injectable()
 export class TencentPlatformProvider implements MeetingPlatformProvider {
+  constructor(private readonly tickets: TencentTicketService) {}
   readonly name = 'tencent';
+  private readonly http: AxiosInstance = axios.create({ baseURL: 'https://api.meeting.qq.com', timeout: 15_000, maxContentLength: 10 * 1024 * 1024 });
+  private readonly appId = process.env.TENCENT_MEETING_APP_ID?.trim() ?? '';
+  private readonly sdkId = process.env.TENCENT_MEETING_SDK_ID?.trim();
+  private readonly secretId = process.env.TENCENT_MEETING_SECRET_ID?.trim() ?? '';
+  private readonly secretKey = process.env.TENCENT_MEETING_SECRET_KEY?.trim() ?? '';
+  private readonly hostUserId = process.env.TENCENT_MEETING_USER_ID?.trim() ?? '';
+  get enabled() { return Boolean(this.appId && this.secretId && this.secretKey && this.hostUserId); }
 
-  private readonly logger = new Logger(TencentPlatformProvider.name);
-  private readonly http: AxiosInstance;
-  private readonly appId: string;
-  private readonly sdkId?: string;
-  private readonly secretId: string;
-  private readonly secretKey: string;
-  /** 默认主持人：企业内的一个 userid，应用代它建会 */
-  private readonly hostUserId: string;
-
-  constructor() {
-    this.appId = process.env.TENCENT_MEETING_APP_ID?.trim() ?? '';
-    this.sdkId = process.env.TENCENT_MEETING_SDK_ID?.trim();
-    this.secretId = process.env.TENCENT_MEETING_SECRET_ID?.trim() ?? '';
-    this.secretKey = process.env.TENCENT_MEETING_SECRET_KEY?.trim() ?? '';
-    this.hostUserId = process.env.TENCENT_MEETING_USER_ID?.trim() ?? '';
-
-    this.http = axios.create({ baseURL: BASE_URL, timeout: 15_000 });
-  }
-
-  /** 四个配置缺一不可：没有主持人就建不了会 */
-  get enabled(): boolean {
-    return Boolean(
-      this.appId && this.secretId && this.secretKey && this.hostUserId,
-    );
-  }
-
-  async createMeeting(
-    input: CreatePlatformMeetingInput,
-  ): Promise<PlatformMeeting> {
-    const data = await this.request<TencentEnvelope>(
-      'POST',
-      PATHS.createMeeting,
-      {
-        userid: input.hostUserId ?? this.hostUserId,
-        instanceid: 1,
-        subject: input.title,
-        type: 0,
-        start_time: toTencentTime(input.startAt),
-        end_time: toTencentTime(input.endAt),
-        /**
-         * 云录制默认开启。
-         * 会后自动成纪要依赖录制文件，让用户每次手动点「录制」不现实。
-         */
-        settings: { auto_record_type: 'cloud' },
-      },
-    );
-
-    const meetingId = asText(data.meeting_id);
-    const meetingCode = asText(data.meeting_number);
-
-    if (!meetingId) {
-      throw new Error('腾讯会议未返回 meeting_id，请检查应用权限');
-    }
-
-    return {
-      externalId: meetingId,
-      code: meetingCode,
-      joinUrl: asText(data.join_url),
-      title: asText(data.subject) || input.title,
-      startAt: input.startAt,
-      endAt: input.endAt,
-      hostUserId: asText(data.userid) || this.hostUserId,
-    };
+  async createMeeting(input: CreatePlatformMeetingInput): Promise<PlatformMeeting> {
+    const data = await this.request('POST', '/v1/meetings', {
+      userid: input.hostUserId ?? this.hostUserId, instanceid: 1, subject: input.title, type: 0,
+      start_time: String(Math.floor(input.startAt.getTime() / 1000)), end_time: String(Math.floor(input.endAt.getTime() / 1000)),
+      settings: { auto_record_type: 'cloud' },
+    });
+    const item = data.meeting_info_list?.[0];
+    if (!item?.meeting_id) throw new Error('腾讯会议未返回会议信息，请检查应用权限');
+    return this.mapMeeting(item, input);
   }
 
   async getMeeting(externalId: string): Promise<PlatformMeeting | null> {
+    const data = await this.request('GET', `/v1/meetings/${encodeURIComponent(externalId)}?userid=${encodeURIComponent(this.hostUserId)}&instanceid=1`);
+    const item = data.meeting_info_list?.[0];
+    return item ? this.mapMeeting(item) : null;
+  }
+
+  async cancelMeeting(externalId: string) {
+    await this.request('POST', `/v1/meetings/${encodeURIComponent(externalId)}/cancel`, {
+      userid: this.hostUserId, instanceid: 1, reason_code: 1, reason_detail: '在 MeetMind 中取消了这场会议',
+    });
+  }
+
+  async listRecordings(externalId: string, startAt?: Date): Promise<PlatformRecording[]> {
+    // The API requires a window of at most 31 days, even when meeting_id is supplied.
+    const center = startAt?.getTime() ?? Date.now();
+    const start = Math.floor((center - 15 * 86400000) / 1000);
+    const end = Math.floor((center + 15 * 86400000) / 1000);
+    const files = new Map<string, PlatformRecording>();
+    for (let page = 1; page <= 100; page++) {
+      const query = new URLSearchParams({ operator_id: this.hostUserId, operator_id_type: '1', meeting_id: externalId,
+        start_time: String(start), end_time: String(end), page_size: '20', page: String(page), query_record_type: '0' });
+      const data = await this.request('GET', `/v1/records?${query}`);
+      for (const meeting of data.record_meetings ?? []) {
+        if (asText(meeting.meeting_id) !== externalId) continue;
+        if (meeting.state !== 3) throw new Error('平台录制仍在处理中，请稍后同步');
+        for (const file of meeting.record_files ?? []) {
+          const id = asText(file.record_file_id);
+          if (!id) throw new Error('平台返回的录制文件标识无效');
+          files.set(id, { externalId: id, downloadUrl: '', size: Number(file.record_size) || 0,
+            startAt: file.record_start_time ? new Date(Number(file.record_start_time)) : undefined,
+            durationSec: file.record_end_time && file.record_start_time ? Math.max(0, (Number(file.record_end_time) - Number(file.record_start_time)) / 1000) : undefined });
+        }
+      }
+      if (page >= Number(data.total_page ?? 1)) return [...files.values()].sort((a,b) => (a.startAt?.getTime() ?? 0) - (b.startAt?.getTime() ?? 0) || a.externalId.localeCompare(b.externalId));
+    }
+    throw new Error('平台资料页数超过处理上限，请分批手动导入');
+  }
+
+  async getRecording(externalId: string, recording: PlatformRecording): Promise<PlatformRecording> {
+    const ticket = await this.tickets.get(() => this.request('POST', '/v1/app/sts-token', { operator_id: this.hostUserId, operator_id_type: 1, valid_time: 6 }));
+    const query = new URLSearchParams({ operator_id: this.hostUserId, operator_id_type: '1' });
+    const data = await this.request('GET', `/v1/addresses/${encodeURIComponent(recording.externalId)}?${query}`, undefined, ticket);
+    if (asText(data.meeting_id) !== externalId || asText(data.record_file_id) !== recording.externalId) throw new Error('平台返回了不属于当前会议的资料，已停止导入');
+    // meeting_summary contains original transcripts, not ai_minutes / AI summaries.
+    const transcript = (Array.isArray(data.meeting_summary) ? data.meeting_summary : [])
+      .find((item: Envelope) => ['txt', 'docx', 'srt', 'vtt'].includes(asText(item.file_type).toLowerCase()) && item.download_address);
+    return { ...recording, downloadUrl: asText(data.audio_address || data.download_address),
+      format: asText(data.audio_address ? data.audio_address_file_type : data.download_address_file_type) || 'mp4',
+      transcriptUrl: transcript ? asText(transcript.download_address) : undefined, transcriptFormat: transcript ? asText(transcript.file_type).toLowerCase() : undefined };
+  }
+
+  private mapMeeting(item: Envelope, fallback?: CreatePlatformMeetingInput): PlatformMeeting {
+    const startAt = item.start_time ? new Date(Number(item.start_time) * 1000) : fallback?.startAt;
+    const endAt = item.end_time ? new Date(Number(item.end_time) * 1000) : fallback?.endAt;
+    if (!startAt || !endAt || !Number.isFinite(startAt.getTime()) || !Number.isFinite(endAt.getTime())) throw new Error('腾讯会议返回的会议时间无效');
+    return { externalId: asText(item.meeting_id), code: asText(item.meeting_code), joinUrl: asText(item.join_url),
+      title: asText(item.subject) || fallback?.title || '腾讯会议', startAt, endAt, hostUserId: asText(item.userid) || this.hostUserId };
+  }
+
+  private async request(method: 'GET' | 'POST', uri: string, body?: Record<string, unknown>, ticket?: string): Promise<Envelope> {
+    const payload = body ? JSON.stringify(body) : '';
+    const headers = buildAuthHeaders({ secretId: this.secretId, secretKey: this.secretKey, appId: this.appId, sdkId: this.sdkId, method, uri, body: payload });
+    headers['X-TC-Registered'] = '1';
+    const token = ticket;
+    if (token) headers['STS-Token'] = token;
     try {
-      const data = await this.request<TencentEnvelope>(
-        'GET',
-        `${PATHS.getMeeting(externalId)}?userid=${encodeURIComponent(
-          this.hostUserId,
-        )}&instanceid=1`,
-      );
-
-      if (!data.meeting_number && !data.meeting_id) {
-        return null;
-      }
-
-      return {
-        externalId: asText(data.meeting_id) || externalId,
-        code: asText(data.meeting_number),
-        joinUrl: asText(data.join_url),
-        title: asText(data.subject),
-        startAt: new Date(asText(data.start_time) || Date.now()),
-        endAt: new Date(asText(data.end_time) || Date.now()),
-        hostUserId: asText(data.userid) || this.hostUserId,
-      };
+      const response = await this.http.request<Envelope>({ method, url: uri, headers, data: payload || undefined });
+      const code = response.data?.error_info?.error_code;
+      if (code) throw new Error(`腾讯会议接口错误 ${code}`);
+      return response.data;
     } catch (error) {
-      // 会议被删掉是正常情况，不当成故障
-      if (this.isNotFound(error)) {
-        return null;
-      }
-
+      // Never persist signed requests, temporary download URLs or response bodies.
+      if (axios.isAxiosError(error)) throw new Error(`腾讯会议接口错误 ${error.response?.data?.error_info?.error_code ?? error.response?.status ?? 'NETWORK'}`);
       throw error;
     }
-  }
-
-  async cancelMeeting(externalId: string): Promise<void> {
-    await this.request('POST', PATHS.cancelMeeting(externalId), {
-      userid: this.hostUserId,
-      instanceid: 1,
-      // 1 = 取消会议（腾讯的 reason_code 枚举）
-      reason_code: 1,
-      reason_detail: '在 MeetMind 中取消了这场会议',
-    });
-  }
-
-  async listRecordings(externalId: string): Promise<PlatformRecording[]> {
-    const data = await this.request<TencentEnvelope>(
-      'GET',
-      `${PATHS.listRecords}?userid=${encodeURIComponent(
-        this.hostUserId,
-      )}&instanceid=1&meeting_id=${encodeURIComponent(externalId)}`,
-    );
-
-    /**
-     * 腾讯把录制挂在「一场会议」下面，一个会议可能有多段文件。
-     * 这里摊平成数组，业务层只关心「有哪些文件可下载」。
-     */
-    const meetings = (data.record_meetings ?? []) as Array<{
-      recording_files?: Array<{
-        record_file_id?: string;
-        download_url?: string;
-        file_size?: number;
-        record_start_time?: string;
-      }>;
-    }>;
-
-    const files = meetings.flatMap((meeting) => meeting.recording_files ?? []);
-
-    return files
-      .filter((file) => !!file.download_url)
-      .map((file) => ({
-        externalId: asText(file.record_file_id),
-        downloadUrl: asText(file.download_url),
-        size: typeof file.file_size === 'number' ? file.file_size : 0,
-        startAt: file.record_start_time
-          ? new Date(file.record_start_time)
-          : undefined,
-      }));
-  }
-
-  /* =========================================================
-     内部
-     ========================================================= */
-
-  private async request<T>(
-    method: 'GET' | 'POST',
-    uri: string,
-    body?: Record<string, unknown>,
-  ): Promise<T> {
-    /**
-     * 参与签名的 body 必须是**实际发送的那串字符**。
-     * 交给 axios 序列化 object 会得到无法预知的顺序，签名就对不上，
-     * 所以这里手动 stringify 并把字符串作为 data 发出去。
-     */
-    const payload = body ? JSON.stringify(body) : '';
-
-    const headers = buildAuthHeaders({
-      secretId: this.secretId,
-      secretKey: this.secretKey,
-      appId: this.appId,
-      sdkId: this.sdkId,
-      method,
-      uri,
-      body: payload,
-    });
-
-    const response = await this.http.request<T>({
-      method,
-      url: uri,
-      headers,
-      data: payload || undefined,
-    });
-
-    const data = response.data as TencentEnvelope;
-    const code = data?.error_info?.error_code;
-
-    if (code && code !== 0) {
-      const message = data.error_info?.message ?? '未知错误';
-
-      this.logger.error(`腾讯会议 API 失败 ${code}: ${message}`);
-
-      throw new Error(`腾讯会议接口返回错误 ${code}：${message}`);
-    }
-
-    return response.data;
-  }
-
-  private isNotFound(error: unknown): boolean {
-    const message = error instanceof Error ? error.message : String(error);
-
-    return /错误\s*90\d+|not\s*found|meeting.*not.*exist/i.test(message);
   }
 }

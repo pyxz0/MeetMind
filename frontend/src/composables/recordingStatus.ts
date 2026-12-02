@@ -1,24 +1,21 @@
 import { reactive } from 'vue'
 
-/**
- * 录音状态（跨页面共享）。
- *
- * 纪要页被 KeepAlive 缓存后会一直运行录音与转写，
- * 用户可能切到别的页面。这里把「是否在录音」同步到全局，
- * 让侧边栏/浮层能提示「后台仍在录音」，避免录了一小时却忘了。
- */
+/** 当前会议的录音状态；录音期间离开页面前必须先停止并保存。 */
 export const recordingStatus = reactive({
   recording: false,
   paused: false,
   /** 已录制秒数，不含暂停期间 */
   seconds: 0,
+  path: '',
 })
 
 export const syncRecordingStatus = (patch: {
   recording?: boolean
   paused?: boolean
   seconds?: number
+  path?: string
 }) => {
+  if (patch.path !== undefined) recordingStatus.path = patch.path
   if (patch.recording !== undefined) {
     recordingStatus.recording = patch.recording
   }

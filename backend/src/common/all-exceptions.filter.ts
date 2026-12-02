@@ -58,6 +58,8 @@ export class AllExceptionsFilter implements ExceptionFilter {
     if (typeof payload === 'string') {
       message = payload;
     } else if (payload && typeof payload === 'object') {
+      const explicitCode = (payload as { code?: unknown }).code;
+      if (typeof explicitCode === 'string') code = explicitCode;
       const raw = (payload as { message?: unknown }).message;
 
       if (Array.isArray(raw)) {

@@ -1,23 +1,22 @@
 import { createRouter, createWebHistory } from 'vue-router'
 
-import HomeView from '../views/HomeView.vue'
-import MeetMindView from '../views/MeetMindView.vue'
-import MinutesView from '../views/MinutesView.vue'
-import UploadMinutesView from '../views/UploadMinutesView.vue'
-import InboxView from '../views/InboxView.vue'
-import MessagesView from '../views/MessagesView.vue'
-import AuditView from '../views/AuditView.vue'
-import HistoryView from '../views/HistoryView.vue'
-import MeetingDetailView from '../views/MeetingDetailView.vue'
-import DraftsView from '../views/DraftsView.vue'
-import DashboardView from '../views/DashboardView.vue'
-import LoginView from '../views/LoginView.vue'
-import ResetPasswordView from '../views/ResetPasswordView.vue'
-import ForgotPasswordView from '../views/ForgotPasswordView.vue'
-import UsersView from '../views/UsersView.vue'
-import MembersView from '../views/MembersView.vue'
-import JoinView from '../views/JoinView.vue'
-import ProfileView from '../views/ProfileView.vue'
+const HomeView = () => import('../views/HomeView.vue')
+const MeetMindView = () => import('../views/WorkbenchView.vue')
+const MinutesView = () => import('../views/MinutesView.vue')
+const UploadMinutesView = () => import('../views/UploadMinutesView.vue')
+const InboxView = () => import('../views/InboxView.vue')
+const AuditView = () => import('../views/AuditView.vue')
+const HistoryView = () => import('../views/HistoryView.vue')
+const MeetingDetailView = () => import('../views/MeetingDetailView.vue')
+const DraftsView = () => import('../views/DraftsView.vue')
+const DashboardView = () => import('../views/DashboardView.vue')
+const LoginView = () => import('../views/LoginView.vue')
+const ResetPasswordView = () => import('../views/ResetPasswordView.vue')
+const ForgotPasswordView = () => import('../views/ForgotPasswordView.vue')
+const UsersView = () => import('../views/UsersView.vue')
+const MembersView = () => import('../views/MembersView.vue')
+const JoinView = () => import('../views/JoinView.vue')
+const ProfileView = () => import('../views/ProfileView.vue')
 import { authStore, type Permission } from '../stores/auth'
 
 declare module 'vue-router' {
@@ -61,19 +60,14 @@ const router = createRouter({
     },
 
     {
-      /**
-       * 首页：MeetMind 入口页。
-       *
-       * 暂时只放四个功能入口（对应左侧导航的四个按钮），
-       * 后续可以在这里继续扩展模块。
-       */
+      /** 工作台：待办验收、纪要核对和近期会议。 */
       path: '/',
       name: 'home',
       component: MeetMindView,
     },
 
     {
-      /** 智能纪要入口：临时会议 / 正式会议 */
+      /** 唯一的新建会议入口 */
       path: '/minutes',
       name: 'minutes',
       component: MinutesView,
@@ -82,15 +76,27 @@ const router = createRouter({
     {
       /** 上传录音 / 会议文件，服务端转写后生成纪要 */
       path: '/minutes/upload',
-      name: 'minutes-upload',
-      component: UploadMinutesView,
+      redirect: '/minutes',
     },
 
     {
-      /** 临时会议的即时纪要流程（原首页内容） */
       path: '/minutes/instant',
-      name: 'minutes-instant',
+      redirect: '/minutes',
+    },
+    {
+      path: '/history/:id/record',
+      name: 'meeting-record',
       component: HomeView,
+    },
+    {
+      path: '/history/:id/upload',
+      name: 'meeting-upload',
+      component: UploadMinutesView,
+    },
+    {
+      path: '/history/:id/video',
+      name: 'meeting-video',
+      component: () => import('../views/VideoMeetingView.vue'),
     },
 
     {
@@ -106,25 +112,32 @@ const router = createRouter({
     },
 
     {
-      /** 收件箱：会议通知与待办提醒 */
+      /** 通知中心：会议通知与私信，待办单独在行动项中处理 */
       path: '/inbox',
       name: 'inbox',
       component: InboxView,
     },
-
     {
-      /** 私信：一对一站内聊天 */
-      path: '/messages',
-      name: 'messages',
-      component: MessagesView,
+      path: '/actions',
+      name: 'actions',
+      component: InboxView,
     },
 
     {
-      /** 私信直链：打开指定会话 */
+      /** 兼容旧私信入口，统一进入通知中心 */
+      path: '/messages',
+      name: 'messages',
+      redirect: (to) => ({ path: '/inbox', query: { ...to.query, tab: 'messages' } }),
+    },
+
+    {
+      /** 兼容旧会话直链 */
       path: '/messages/:id',
       name: 'messages-conversation',
-      component: MessagesView,
-      props: true,
+      redirect: (to) => ({
+        path: '/inbox',
+        query: { ...to.query, tab: 'messages', conversation: to.params.id },
+      }),
     },
 
     {
@@ -137,7 +150,6 @@ const router = createRouter({
       path: '/history/:id',
       name: 'meeting-detail',
       component: MeetingDetailView,
-      props: true,
     },
 
     {
@@ -217,6 +229,8 @@ const router = createRouter({
  * 真正的权限判定始终在后端 —— 前端隐藏按钮不等于安全。
  */
 router.beforeEach((to) => {
+  if (to.path === '/users' && (authStore.user?.role !== 'SUPER_ADMIN' || authStore.isImpersonating.value)) return { path: '/' }
+  if (to.path === '/settings/members' && authStore.user?.tenantType !== 'COMPANY') return { path: '/' }
   const requiresAuth = to.meta.requiresAuth !== false
 
   if (!requiresAuth) {

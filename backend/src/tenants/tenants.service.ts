@@ -9,6 +9,8 @@ import { AuditService } from '../audit/audit.service';
 import type { AuthenticatedUser } from '../auth/auth.decorators';
 import type { TenantRoleName, TenantTypeName } from '../auth/permissions';
 import { permissionsOf } from '../auth/permissions';
+import type { Prisma } from '@prisma/client';
+import { lockMembershipUsers } from './membership-lock';
 import {
   INVITE_TTL_DAYS,
   createInviteToken,
@@ -34,7 +36,7 @@ export class TenantsService {
    */
   async listMine(user: AuthenticatedUser) {
     const rows = await this.prisma.membership.findMany({
-      where: { userId: user.id },
+      where: { userId: user.id, tenant: { status: 'ACTIVE' } },
       select: {
         role: true,
         createdAt: true,
@@ -69,18 +71,19 @@ export class TenantsService {
    * 这一条放在应用层而不是数据库，是为了将来放开时只改这一个判断。
    */
   async create(user: AuthenticatedUser, input: { name: string }) {
-    const existing = await this.prisma.membership.findFirst({
-      where: { userId: user.id, tenant: { type: 'COMPANY' } },
-      select: { role: true, tenant: { select: { name: true } } },
-    });
-
-    if (existing) {
-      throw new BadRequestException(
-        `你已经属于企业「${existing.tenant.name}」，一个账号只能加入一个企业`,
-      );
-    }
-
     const tenant = await this.prisma.$transaction(async (tx) => {
+      await lockMembershipUsers(tx, [user.id]);
+      const existing = await tx.membership.findFirst({
+        where: { userId: user.id, tenant: { type: 'COMPANY' } },
+        select: { role: true, tenant: { select: { name: true } } },
+      });
+
+      if (existing) {
+        throw new BadRequestException(
+          `你已经属于企业「${existing.tenant.name}」，一个账号只能加入一个企业`,
+        );
+      }
+
       const created = await tx.tenant.create({
         data: { name: input.name.trim(), type: 'COMPANY' },
       });
@@ -102,6 +105,7 @@ export class TenantsService {
     });
 
     await this.audit.record(user, {
+      tenantId: tenant.id,
       action: 'tenant.create',
       resourceType: 'tenant',
       resourceId: tenant.id,
@@ -168,35 +172,36 @@ export class TenantsService {
     tenantId: string,
     targetUserId: number,
   ) {
-    const myRole = await this.assertManager(operator, tenantId);
+    const target = await this.prisma.$transaction(async (tx) => {
+      await lockMembershipUsers(tx, [operator.id, targetUserId]);
+      const myRole = await this.assertManager(operator, tenantId, tx);
 
-    if (targetUserId === operator.id) {
-      throw new BadRequestException(
-        '不能移除自己。如需退出，请先把空间转交给他人',
-      );
-    }
+      if (targetUserId === operator.id) {
+        throw new BadRequestException(
+          '不能移除自己。如需退出，请先把空间转交给他人',
+        );
+      }
 
-    const target = await this.prisma.membership.findUnique({
-      where: { tenantId_userId: { tenantId, userId: targetUserId } },
-      select: {
-        role: true,
-        user: { select: { id: true, name: true, activeTenantId: true } },
-      },
-    });
+      const target = await tx.membership.findUnique({
+        where: { tenantId_userId: { tenantId, userId: targetUserId } },
+        select: {
+          role: true,
+          user: { select: { id: true, name: true, activeTenantId: true } },
+        },
+      });
 
-    if (!target) {
-      throw new NotFoundException('该成员不在此空间');
-    }
+      if (!target) {
+        throw new NotFoundException('该成员不在此空间');
+      }
 
-    if (target.role === 'OWNER') {
-      throw new ForbiddenException('不能移除空间所有者');
-    }
+      if (target.role === 'OWNER') {
+        throw new ForbiddenException('不能移除空间所有者');
+      }
 
-    if (target.role === 'ADMIN' && myRole !== 'OWNER') {
-      throw new ForbiddenException('只有所有者可以移除管理员');
-    }
+      if (target.role === 'ADMIN' && myRole !== 'OWNER') {
+        throw new ForbiddenException('只有所有者可以移除管理员');
+      }
 
-    await this.prisma.$transaction(async (tx) => {
       await tx.membership.delete({
         where: { tenantId_userId: { tenantId, userId: targetUserId } },
       });
@@ -228,9 +233,11 @@ export class TenantsService {
           });
         }
       }
+      return target;
     });
 
     await this.audit.record(operator, {
+      tenantId: tenantId,
       action: 'tenant.member.remove',
       resourceType: 'tenant',
       resourceId: tenantId,
@@ -252,20 +259,22 @@ export class TenantsService {
   async switchActive(user: AuthenticatedUser, tenantId: string) {
     const membership = await this.prisma.membership.findUnique({
       where: { tenantId_userId: { tenantId, userId: user.id } },
-      select: { role: true, tenant: { select: { id: true, name: true, type: true } } },
+      select: {
+        role: true,
+        tenant: { select: { id: true, name: true, type: true, status: true } },
+      },
     });
 
-    if (!membership) {
+    if (!membership || membership.tenant.status !== 'ACTIVE') {
       // 不泄露"这个空间存在但你没权限"
       throw new NotFoundException('空间不存在');
     }
 
-    if (user.activeTenantId !== tenantId) {
-      await this.prisma.user.update({
-        where: { id: user.id },
-        data: { activeTenantId: tenantId },
-      });
-    }
+    // The request space may already match while another tab changed the preference.
+    await this.prisma.user.update({
+      where: { id: user.id },
+      data: { activeTenantId: tenantId },
+    });
 
     const tenantRole = membership.role as TenantRoleName;
 
@@ -288,15 +297,21 @@ export class TenantsService {
   private async assertManager(
     user: AuthenticatedUser,
     tenantId: string,
+    db: Prisma.TransactionClient = this.prisma,
   ): Promise<TenantRoleName> {
-    const membership = await this.prisma.membership.findUnique({
+    const membership = await db.membership.findUnique({
       where: { tenantId_userId: { tenantId, userId: user.id } },
-      select: { role: true },
+      select: { role: true, tenant: { select: { type: true, status: true } } },
     });
 
     const role = membership?.role as TenantRoleName | undefined;
 
-    if (!role || !MANAGER_ROLES.includes(role)) {
+    if (
+      !role ||
+      !MANAGER_ROLES.includes(role) ||
+      membership?.tenant.type !== 'COMPANY' ||
+      membership.tenant.status !== 'ACTIVE'
+    ) {
       throw new NotFoundException('空间不存在');
     }
 
@@ -324,39 +339,40 @@ export class TenantsService {
       maxUses?: number;
     },
   ) {
-    const myRole = await this.assertManager(operator, tenantId);
-
-    const role = input.role ?? 'MEMBER';
-
-    /** 不能通过邀请造出第二个所有者 —— 转让是独立操作，不能走链接 */
-    if (role === 'OWNER') {
-      throw new BadRequestException('不能邀请所有者');
-    }
-
-    /** 管理员只能邀请普通成员，只有所有者能邀请管理员 */
-    if (role === 'ADMIN' && myRole !== 'OWNER') {
-      throw new ForbiddenException('只有所有者可以邀请管理员');
-    }
-
-    const maxUses = Math.min(Math.max(input.maxUses ?? 1, 1), 50);
-
     const token = createInviteToken();
     const expiresAt = new Date(Date.now() + INVITE_TTL_DAYS * 86400_000);
+    const role = input.role ?? 'MEMBER';
+    const maxUses = Math.min(Math.max(input.maxUses ?? 1, 1), 50);
+    const invite = await this.prisma.$transaction(async (tx) => {
+      await lockMembershipUsers(tx, [operator.id]);
+      const myRole = await this.assertManager(operator, tenantId, tx);
 
-    const invite = await this.prisma.tenantInvite.create({
-      data: {
-        tenantId,
-        tokenHash: hashInviteToken(token),
-        phone: input.phone?.trim() || null,
-        role,
-        maxUses,
-        expiresAt,
-        createdBy: operator.id,
-      },
-      select: { id: true, phone: true, role: true, maxUses: true },
+      /** 不能通过邀请造出第二个所有者 —— 转让是独立操作，不能走链接 */
+      if (role === 'OWNER') {
+        throw new BadRequestException('不能邀请所有者');
+      }
+
+      /** 管理员只能邀请普通成员，只有所有者能邀请管理员 */
+      if (role === 'ADMIN' && myRole !== 'OWNER') {
+        throw new ForbiddenException('只有所有者可以邀请管理员');
+      }
+
+      return tx.tenantInvite.create({
+        data: {
+          tenantId,
+          tokenHash: hashInviteToken(token),
+          phone: input.phone?.trim() || null,
+          role,
+          maxUses,
+          expiresAt,
+          createdBy: operator.id,
+        },
+        select: { id: true, phone: true, role: true, maxUses: true },
+      });
     });
 
     await this.audit.record(operator, {
+      tenantId: tenantId,
       action: 'tenant.invite.create',
       resourceType: 'tenant',
       resourceId: tenantId,
@@ -430,6 +446,7 @@ export class TenantsService {
     }
 
     await this.audit.record(operator, {
+      tenantId: tenantId,
       action: 'tenant.invite.revoke',
       resourceType: 'tenant',
       resourceId: tenantId,
@@ -461,7 +478,7 @@ export class TenantsService {
       },
     });
 
-    if (!invite) {
+    if (!invite || invite.tenant.type !== 'COMPANY') {
       throw new NotFoundException('邀请链接无效');
     }
 
@@ -492,113 +509,110 @@ export class TenantsService {
    * 否则两个请求同时点一个单次链接都会通过前置检查，双双加入。
    */
   async acceptInvite(user: AuthenticatedUser, token: string) {
-    const invite = await this.prisma.tenantInvite.findUnique({
-      where: { tokenHash: hashInviteToken(token) },
-      select: {
-        id: true,
-        tenantId: true,
-        phone: true,
-        role: true,
-        maxUses: true,
-        usedCount: true,
-        expiresAt: true,
-        tenant: { select: { name: true } },
-      },
+    const tokenHash = hashInviteToken(token);
+    // Discovery only; the invite and authorization are reloaded under locks.
+    const hint = await this.prisma.tenantInvite.findUnique({
+      where: { tokenHash },
+      select: { createdBy: true },
     });
-
-    if (!invite) {
-      throw new NotFoundException('邀请链接无效');
-    }
-
-    /**
-     * 幂等检查放在**最前面**，在过期、用尽、手机号校验之前。
-     *
-     * 理由：他已经是成员了，这条链接是什么状态都不重要。
-     * 反过来（先校验链接）会让"加入成功后刷新页面"或"再点一次链接"
-     * 显示「邀请链接已被使用」—— 用户会以为自己没进去。
-     */
-    const existing = await this.prisma.membership.findUnique({
-      where: {
-        tenantId_userId: { tenantId: invite.tenantId, userId: user.id },
-      },
-      select: { role: true },
-    });
-
-    if (existing) {
-      return {
-        tenantId: invite.tenantId,
-        tenantName: invite.tenant.name,
-        role: existing.role as TenantRoleName,
-        alreadyMember: true,
-      };
-    }
-
-    if (invite.expiresAt.getTime() <= Date.now()) {
-      throw new BadRequestException('邀请链接已过期，请联系管理员重新生成');
-    }
-
-    if (invite.usedCount >= invite.maxUses) {
-      throw new BadRequestException('邀请链接已被使用');
-    }
-
-    if (invite.phone && invite.phone !== user.phone) {
-      throw new ForbiddenException('这个邀请是发给其他手机号的');
-    }
-
-    const otherCompany = await this.prisma.membership.findFirst({
-      where: { userId: user.id, tenant: { type: 'COMPANY' } },
-      select: { tenant: { select: { name: true } } },
-    });
-
-    if (otherCompany) {
-      throw new BadRequestException(
-        `你已经属于企业「${otherCompany.tenant.name}」，一个账号只能加入一个企业`,
-      );
-    }
-
-    const role = invite.role as TenantRoleName;
-
-    await this.prisma.$transaction(async (tx) => {
-      /**
-       * 原子扣减：把"还没用满、还没过期"写进 WHERE。
-       * 先 SELECT 判断再 UPDATE 的写法在并发下会放过两次。
-       */
+    if (!hint) throw new NotFoundException('邀请链接无效');
+    const result = await this.prisma.$transaction(async (tx) => {
+      await lockMembershipUsers(tx, [user.id, hint.createdBy]);
+      const invite = await tx.tenantInvite.findUnique({
+        where: { tokenHash },
+        include: {
+          tenant: { select: { name: true, type: true, status: true } },
+        },
+      });
+      if (
+        !invite ||
+        invite.tenant.type !== 'COMPANY' ||
+        invite.tenant.status !== 'ACTIVE'
+      ) {
+        throw new NotFoundException('邀请链接无效');
+      }
+      const existing = await tx.membership.findUnique({
+        where: {
+          tenantId_userId: { tenantId: invite.tenantId, userId: user.id },
+        },
+        select: { role: true },
+      });
+      if (existing)
+        return {
+          tenantId: invite.tenantId,
+          tenantName: invite.tenant.name,
+          role: existing.role,
+          alreadyMember: true,
+          inviteId: invite.id,
+        };
+      if (invite.expiresAt.getTime() <= Date.now())
+        throw new BadRequestException('邀请链接已过期，请联系管理员重新生成');
+      if (invite.usedCount >= invite.maxUses)
+        throw new BadRequestException('邀请链接已被使用');
+      if (invite.phone && invite.phone !== user.phone)
+        throw new ForbiddenException('这个邀请是发给其他手机号的');
+      const inviter = await tx.membership.findUnique({
+        where: {
+          tenantId_userId: {
+            tenantId: invite.tenantId,
+            userId: invite.createdBy,
+          },
+        },
+        select: { role: true, user: { select: { isActive: true } } },
+      });
+      if (
+        !inviter?.user.isActive ||
+        !MANAGER_ROLES.includes(inviter.role) ||
+        invite.role === 'OWNER' ||
+        (invite.role === 'ADMIN' && inviter.role !== 'OWNER')
+      ) {
+        throw new ForbiddenException(
+          '邀请人的权限已变更，请联系管理员重新邀请',
+        );
+      }
+      const otherCompany = await tx.membership.findFirst({
+        where: { userId: user.id, tenant: { type: 'COMPANY' } },
+        select: { tenant: { select: { name: true } } },
+      });
+      if (otherCompany)
+        throw new BadRequestException(
+          `你已经属于企业「${otherCompany.tenant.name}」，一个账号只能加入一个企业`,
+        );
       const claimed = await tx.$queryRaw<Array<{ used_count: number }>>`
-        UPDATE "tenant_invites"
-           SET "used_count" = "used_count" + 1
-         WHERE "id" = ${invite.id}
-           AND "used_count" < "max_uses"
-           AND "expires_at" > now()
+        UPDATE "tenant_invites" SET "used_count" = "used_count" + 1
+        WHERE "id" = ${invite.id} AND "used_count" < "max_uses" AND "expires_at" > now()
         RETURNING "used_count"
       `;
-
-      if (!claimed.length) {
-        throw new BadRequestException('邀请链接已被使用');
-      }
-
+      if (!claimed.length)
+        throw new BadRequestException('邀请链接已失效或被使用');
       await tx.membership.create({
-        data: { tenantId: invite.tenantId, userId: user.id, role },
+        data: { tenantId: invite.tenantId, userId: user.id, role: invite.role },
       });
-
-      /** 加入后直接切过去：他接下来一定是要进去看看，多一步切换是多余的 */
       await tx.user.update({
         where: { id: user.id },
         data: { activeTenantId: invite.tenantId },
       });
+      return {
+        tenantId: invite.tenantId,
+        tenantName: invite.tenant.name,
+        role: invite.role,
+        alreadyMember: false,
+        inviteId: invite.id,
+      };
     });
-
-    await this.audit.record(user, {
-      action: 'tenant.member.join',
-      resourceType: 'tenant',
-      resourceId: invite.tenantId,
-      metadata: { via: 'invite', inviteId: invite.id, role },
-    });
-
-    return {
-      tenantId: invite.tenantId,
-      tenantName: invite.tenant.name,
-      role,
-      alreadyMember: false,
-    };
+    if (!result.alreadyMember)
+      await this.audit.record(user, {
+        tenantId: result.tenantId,
+        action: 'tenant.member.join',
+        resourceType: 'tenant',
+        resourceId: result.tenantId,
+        metadata: {
+          via: 'invite',
+          inviteId: result.inviteId,
+          role: result.role,
+        },
+      });
+    const { inviteId: _inviteId, ...response } = result;
+    return response;
   }
 }

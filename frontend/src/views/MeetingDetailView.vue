@@ -1,4 +1,10 @@
 <script setup lang="ts">
+import RecordingProcessingPanel from '../components/RecordingProcessingPanel.vue'
+import MeetingPreparationPanel from '../components/MeetingPreparationPanel.vue'
+import VideoMeetingEntry from '../components/VideoMeetingEntry.vue'
+import PlatformSyncPanel from '../components/PlatformSyncPanel.vue'
+import { canCaptureMeeting } from "../utils/meetingCapture"
+import { minutesStatusLabel } from '../utils/meetingStatus'
 import { computed, reactive, ref, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -46,7 +52,7 @@ import {
 } from '../api/meeting'
 import { listContacts, type Contact } from '../api/auth'
 import MeetingAudioPlayer from '../components/MeetingAudioPlayer.vue'
-import MeetingResultComponent from '../components/MeetingResult.vue'
+import MinutesReviewPanel from '../components/MinutesReviewPanel.vue'
 import UserProfileDialog from '../components/UserProfileDialog.vue'
 import MeetingShareDialog from '../components/MeetingShareDialog.vue'
 import MeetingAskDrawer from '../components/MeetingAskDrawer.vue'
@@ -54,6 +60,7 @@ const route = useRoute()
 const router = useRouter()
 
 const meeting = ref<MeetingRecord | null>(null)
+const minutesReviewPanel = ref<InstanceType<typeof MinutesReviewPanel> | null>(null)
 
 /** 分享弹窗状态 */
 const shareDialogVisible = ref(false)
@@ -92,6 +99,8 @@ const openProfile = (userId?: number | null) => {
  * 后端已强制校验，前端隐藏按钮只为避免用户点了才收到 403。
  */
 const canEdit = computed(() => meeting.value?.canEdit === true)
+const canCapture = computed(() => canCaptureMeeting(meeting.value))
+const hasMinutes = computed(() => !!meeting.value?.summary?.trim() || !!meeting.value?.minutesVersion)
 const canShare = computed(() => meeting.value?.canShare === true)
 const canEditTodos = computed(() => meeting.value?.canEditTodos === true)
 const canManageMembers = computed(
@@ -210,7 +219,7 @@ const scheduleForm = reactive({
 })
 
 const openScheduleDialog = async () => {
-  if (!meeting.value) return
+  if (!meeting.value || !canEditSchedule.value) return
 
   scheduleForm.title = meeting.value.title || ''
   scheduleForm.scheduledAt = meeting.value.scheduledAt
@@ -238,7 +247,7 @@ const openScheduleDialog = async () => {
 }
 
 const submitSchedule = async () => {
-  if (!meeting.value) return
+  if (!meeting.value || !canEditSchedule.value) return
 
   if (!scheduleForm.scheduledAt) {
     ElMessage.warning('请选择开会时间')
@@ -323,7 +332,7 @@ const pinning = ref(false)
  * 后端 updatePinned 只改 pinnedAt，不碰待办与状态。
  */
 const handleTogglePin = async () => {
-  if (!meeting.value) return
+  if (!meeting.value || !canEdit.value) return
 
   const nextPinned = !meeting.value.pinnedAt
 
@@ -373,6 +382,7 @@ const leaderAdding = ref(false)
 const selectedLeaderIds = ref<number[]>([])
 
 const handleAddLeader = async () => {
+  if (!canManageMembers.value) return
   if (!meeting.value || !selectedLeaderIds.value.length) return
 
   leaderAdding.value = true
@@ -404,6 +414,7 @@ const handleAddLeader = async () => {
 }
 
 const handleRemoveLeader = async (leader: MemberBrief) => {
+  if (!canManageMembers.value) return
   if (!meeting.value) return
 
   try {
@@ -430,6 +441,7 @@ const memberSelecting = ref(false)
 const selectedMemberIds = ref<number[]>([])
 
 const handleAddMember = async () => {
+  if (!canManageMembers.value) return
   if (!meeting.value || !selectedMemberIds.value.length) return
 
   memberSelecting.value = true
@@ -460,6 +472,7 @@ const handleAddMember = async () => {
 }
 
 const handleRemoveMember = async (member: MemberBrief) => {
+  if (!canManageMembers.value) return
   if (!meeting.value) return
 
   try {
@@ -485,6 +498,7 @@ const memberCandidates = computed(() => {
 const audioOpenUpdating = ref(false)
 
 const handleAudioOpenChange = async (value: boolean) => {
+  if (!canToggleAudio.value) return
   if (!meeting.value) return
 
   audioOpenUpdating.value = true
@@ -513,12 +527,14 @@ const handleAudioOpenChange = async (value: boolean) => {
 
 // 打开编辑标题弹窗
 const openEditTitle = () => {
+  if (!canEdit.value) return
   editTitle.value = meeting.value?.title || ''
   editTitleDialogVisible.value = true
 }
 
 // 保存会议标题
 const handleUpdateTitle = async () => {
+  if (!canEdit.value) return
   const title = editTitle.value.trim()
 
   if (!title) {
@@ -562,6 +578,8 @@ const loadMeeting = async () => {
     }
 
     meeting.value = detail
+    // 行动项修改后重新核对引用与缺失项；正在编辑的输入由面板保留。
+    void minutesReviewPanel.value?.reload()
   } catch (error) {
     console.error('会议详情加载失败：', error)
     ElMessage.error('会议详情加载失败，请检查后端服务')
@@ -640,6 +658,7 @@ const handleTodoStatusChange = async (
   todo: any,
   status: 'OPEN' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED'
 ) => {
+  if (todo.canChangeStatus !== true || todo.status === 'SUBMITTED') return
   if (!todo.id) {
     ElMessage.error('待办 ID 不存在')
     return
@@ -674,7 +693,7 @@ const parseChecklistText = (text: string) =>
     .slice(0, 20)
 
 const handleCreateTodo = async () => {
-  if (!meeting.value) return
+  if (!meeting.value || !canEdit.value) return
 
   if (!todoForm.value.content.trim()) {
     ElMessage.warning('请输入待办内容')
@@ -721,6 +740,7 @@ const handleCreateTodo = async () => {
 
 /** 打开编辑待办弹窗 */
 const handleEditTodo = (todo: any) => {
+  if (!canEdit.value) return
   editTodoForm.value = {
     id: todo.id,
     content: todo.content || '',
@@ -739,6 +759,7 @@ const handleEditTodo = (todo: any) => {
 
 /** 提交待办编辑 */
 const handleUpdateTodo = async () => {
+  if (!canEdit.value) return
   if (!editTodoForm.value.content.trim()) {
     ElMessage.warning('请输入待办内容')
     return
@@ -795,6 +816,7 @@ const handleUpdateTodo = async () => {
 }
 
 const handleDeleteTodo = async (todo: any) => {
+  if (!canEdit.value) return
   if (!todo.id) {
     ElMessage.error('待办 ID 不存在')
     return
@@ -829,6 +851,7 @@ const handleDeleteTodo = async (todo: any) => {
    ========================= */
 
 const openSubmitDialog = (todo: TodoItem) => {
+  if (todo.canSubmit !== true) return
   submitTarget.value = todo
   submitNote.value = ''
   submitFiles.value = []
@@ -836,7 +859,7 @@ const openSubmitDialog = (todo: TodoItem) => {
 }
 
 const handleSubmitTodo = async () => {
-  if (!submitTarget.value?.id) return
+  if (!submitTarget.value?.id || submitTarget.value.canSubmit !== true) return
 
   submitSubmitting.value = true
 
@@ -933,6 +956,7 @@ const withdrawFromView = () => {
 
 /** 在「查看」弹窗里直接勾验收要点 */
 const toggleCheckInView = async (item: ChecklistItem, done: boolean) => {
+  if (!canEditTodos.value) return
   const todo = viewTodo.value
 
   if (!todo?.id) return
@@ -962,6 +986,7 @@ const openChecklist = (todo: TodoItem) => {
 }
 
 const handleToggleCheckItem = async (item: ChecklistItem, done: boolean) => {
+  if (!canEditTodos.value) return
   const todo = checklistTodo.value
 
   if (!todo?.id) return
@@ -984,6 +1009,7 @@ const handleToggleCheckItem = async (item: ChecklistItem, done: boolean) => {
 
 /** 验收通过 */
 const handleAcceptSubmission = async (todo: TodoItem) => {
+  if (todo.canReview !== true) return
   const submissionId = todo.latestSubmission?.id
 
   if (!submissionId) return
@@ -1022,6 +1048,7 @@ const handleAcceptSubmission = async (todo: TodoItem) => {
 
 /** 打回：原因必填 */
 const handleRejectSubmission = async (todo: TodoItem) => {
+  if (todo.canReview !== true) return
   const submissionId = todo.latestSubmission?.id
 
   if (!submissionId) return
@@ -1058,6 +1085,7 @@ const handleRejectSubmission = async (todo: TodoItem) => {
 
 /** 撤回提交 */
 const handleWithdrawSubmission = async (todo: TodoItem) => {
+  if (todo.canWithdraw !== true) return
   const submissionId = todo.latestSubmission?.id
 
   if (!submissionId) return
@@ -1271,7 +1299,7 @@ const submissionStatusType = (status: string) => {
 
 /** 重新生成当前会议的 AI 纪要 */
 const handleRegenerate = async () => {
-  if (!meeting.value) {
+  if (!meeting.value || !canEdit.value) {
     return
   }
 
@@ -1313,7 +1341,7 @@ const handleCompletionStatusChange = async (
     | 'COMPLETED'
     | 'CANCELLED'
 ) => {
-  if (!meeting.value) {
+  if (!meeting.value || !canEdit.value) {
     return
   }
 
@@ -1588,11 +1616,16 @@ onMounted(async () => {
       <template v-if="meeting">
         <!-- 只读共享者会看到这一条，避免误以为是页面坏了 -->
         <p v-if="isReadOnly" class="note note-top">
-          这份纪要由会议拥有者共享给你，只能查看。需要修改，请联系拥有者调整权限。
+          会议内容为只读，如需修改请联系会议负责人。行动项按你的指派与验收权限处理。
         </p>
 
         <!-- 一张纪要纸：页眉五栏、操作栏、标题与印、朱线、摘要与决策、待办、原文、人员 -->
         <article class="sheet minutes">
+          <div class="title-row"><h1 class="doc-title">{{ meeting.title || `会议 #${meeting.id}` }}</h1></div>
+          <div class="meeting-progress-line">
+            <span>{{ minutesStatusLabel(meeting) }}</span>
+            <span>行动项 {{ meeting.todos.filter(todo => todo.status === 'COMPLETED').length }}/{{ meeting.todos.length }} 已完成</span>
+          </div>
           <!-- 页眉：五栏字段，只靠竖栏线分栏 -->
           <header class="meta-band">
             <div class="field">
@@ -1632,7 +1665,7 @@ onMounted(async () => {
             </div>
 
             <div class="field">
-              <span class="field-k">状态</span>
+              <span class="field-k">会议进展</span>
 
               <div class="field-v field-status">
                 <span v-if="!canEdit" class="m-status" :class="`m-status--${statusKey(meeting.completionStatus)}`">
@@ -1694,7 +1727,24 @@ onMounted(async () => {
             </el-button>
           </div>
 
+          <MeetingPreparationPanel :meeting="meeting" @updated="loadMeeting" />
+          <VideoMeetingEntry :key="'video-' + meeting.id" :meeting-id="meeting.id" />
+          <PlatformSyncPanel v-if="meeting.sourcePlatform === 'tencent' || meeting.externalJoinUrl" :key="'sync-' + meeting.id" :meeting-id="meeting.id" @completed="loadMeeting" />
+          <RecordingProcessingPanel :key="meeting.id" :meeting-id="meeting.id" :has-audio="!!meeting.hasAudio" :can-process="canCapture && !!meeting.canListenAudio" @completed="loadMeeting" />
+          <section v-if="canCapture" class="capture-bar">
+            <div><strong>记录这场会议</strong><p>录音、原文与生成的纪要都保存在这里。</p></div>
+            <div class="capture-actions">
+              <el-button type="primary" @click="router.push(`/history/${meeting.id}/record`)">开始记录</el-button>
+              <el-button @click="router.push(`/history/${meeting.id}/record?mode=text`)">粘贴原文</el-button>
+            </div>
+          </section>
+          <div class="capture-files">
+            <el-button link type="primary" @click="router.push(`/history/${meeting.id}/upload`)">{{ canEdit ? '上传录音 / 会议文件' : '查看会议文件' }}</el-button>
+          </div>
+
           <!-- 参会人员与录音开放：放在标题上方，先看人，再看事 -->
+          <details class="attendee-details">
+            <summary>参会人员与录音设置 <span>负责人 {{ meeting.leaders?.length ?? 0 }} 位 · 成员 {{ meeting.members?.length ?? 0 }} 位</span></summary>
           <section class="sec sec-attendees">
             <div class="sec-h">
               <span class="sec-t">参会人员</span>
@@ -1799,12 +1849,13 @@ onMounted(async () => {
           </section>
 
           <!-- 操作栏：信息在左、操作在右，放在标题上方方便直接够到 -->
+          </details>
           <footer class="foot">
             <div class="foot-meta">
               <span>创建于 {{ formatDate(meeting.createdAt) }}</span>
 
               <span v-if="meeting.scheduledAt">
-                预约 {{ formatScheduledAt(meeting.scheduledAt) }}（{{ isUpcoming ? '未开始' : '已到时间' }}）
+                开会时间 {{ formatScheduledAt(meeting.scheduledAt) }}
               </span>
 
               <span v-if="!meeting.isOwner">他人共享</span>
@@ -1839,6 +1890,9 @@ onMounted(async () => {
                 共享
               </el-button>
 
+              <details v-if="canEdit" class="meeting-more">
+                <summary>更多操作</summary>
+                <div class="meeting-more-menu">
               <el-button v-if="canEdit" @click="openEditTitle">
                 编辑标题
               </el-button>
@@ -1855,25 +1909,15 @@ onMounted(async () => {
                 @click="handleRegenerate">
                 重新生成纪要
               </el-button>
+                </div>
+              </details>
             </div>
           </footer>
 
           <!-- 标题行：宋体大字；只有已完成的会议才盖章 -->
-          <div class="title-row">
-            <h1 class="doc-title">
-              {{ meeting.title || `会议 #${meeting.id}` }}
-            </h1>
-
-            <span v-if="meeting.completionStatus === 'COMPLETED'" class="stamp">
-              已归档
-            </span>
-          </div>
-
-          <div class="red-rule" />
-
           <!-- 摘要与「一 核心决策」复用 MeetingResult 的排法 -->
-          <div class="minutes-body">
-            <MeetingResultComponent :result="meeting" />
+          <div v-if="hasMinutes" class="minutes-body">
+            <MinutesReviewPanel ref="minutesReviewPanel" :meeting-id="meeting.id" @changed="loadMeeting" />
           </div>
 
           <!-- 二 待办事项：能改的人直接改，按台账行排 -->
@@ -1922,6 +1966,8 @@ onMounted(async () => {
                     </span>
 
                     <!-- 编辑贴着任务右侧，和任务文字同一行垂直居中 -->
+                    <el-button v-if="minutesReviewPanel?.hasTodoEvidence(todo.id)" link type="primary" @click="minutesReviewPanel?.showTodoSource(todo.id)">依据</el-button>
+                    <span v-else class="no-source-hint">未关联依据</span>
                     <el-button v-if="canEdit" link class="todo-edit" @click="handleEditTodo(todo)">
                       编辑
                     </el-button>
@@ -1949,7 +1995,7 @@ onMounted(async () => {
 
                     <!-- 有截止文本却解析不出日期：到期不会提醒，得让用户看见 -->
                     <el-tooltip v-else-if="todo.deadline && !todo.deadlineAt"
-                      content="这句截止时间是自然语言，没能解析成具体日期，到期不会提醒。点「编辑」选一个日期。"
+                      :content="canEdit ? '截止时间未解析成具体日期，到期不会提醒。点「编辑」选一个日期。' : '截止时间未解析成具体日期，到期不会提醒。请联系会议负责人补充。'"
                       placement="top">
                       <span class="due-flag due-flag-soft">未确认</span>
                     </el-tooltip>
@@ -2071,7 +2117,7 @@ onMounted(async () => {
   </div>
 
   <!-- 共享：弹窗外壳由全局样式统一，内容由 MeetingShareDialog 承担 -->
-  <MeetingShareDialog v-if="meeting" v-model="shareDialogVisible" :meeting-id="meeting.id"
+  <MeetingShareDialog v-if="meeting && canShare" v-model="shareDialogVisible" :meeting-id="meeting.id"
     :meeting-title="meeting.title || `会议 #${meeting.id}`" />
 
   <!-- 追问：只读问答，回答不回写会议数据 -->
@@ -2081,7 +2127,7 @@ onMounted(async () => {
   <!-- 个人主页：点任何一个人名都能打开 -->
   <UserProfileDialog v-model="profileVisible" :user-id="profileUserId" />
 
-  <el-dialog v-model="scheduleDialogVisible" :title="scheduleLocked ? '补填会议号' : '编辑预约信息'" width="520px">
+  <el-dialog v-if="canEditSchedule" v-model="scheduleDialogVisible" :title="scheduleLocked ? '补填会议号' : '编辑预约信息'" width="520px">
     <p class="note note-flat">
       <template v-if="scheduleLocked">
         会议已到时间，时间与人员不能再改；会议号属于记录信息，随时可以补。
@@ -2134,7 +2180,7 @@ onMounted(async () => {
     </template>
   </el-dialog>
 
-  <el-dialog v-model="todoDialogVisible" title="新增待办事项" width="500px">
+  <el-dialog v-if="canEdit" v-model="todoDialogVisible" title="新增待办事项" width="500px">
     <el-form :model="todoForm" label-width="80px">
       <el-form-item label="待办内容">
         <el-input v-model="todoForm.content" type="textarea" :rows="3" placeholder="请输入待办内容" />
@@ -2176,7 +2222,7 @@ onMounted(async () => {
     </template>
   </el-dialog>
 
-  <el-dialog v-model="editTodoDialogVisible" title="编辑待办事项" width="500px">
+  <el-dialog v-if="canEdit" v-model="editTodoDialogVisible" title="编辑待办事项" width="500px">
     <el-form :model="editTodoForm" label-width="80px">
       <el-form-item label="任务内容" required>
         <el-input v-model="editTodoForm.content" type="textarea" :rows="3" placeholder="请输入待办事项" />
@@ -2223,7 +2269,7 @@ onMounted(async () => {
     </template>
   </el-dialog>
 
-  <el-dialog v-model="editTitleDialogVisible" title="编辑会议标题" width="450px">
+  <el-dialog v-if="canEdit" v-model="editTitleDialogVisible" title="编辑会议标题" width="450px">
     <el-form label-width="90px">
       <el-form-item label="会议标题" required>
         <el-input v-model="editTitle" maxlength="200" show-word-limit placeholder="请输入会议标题"
@@ -2287,7 +2333,7 @@ onMounted(async () => {
           <ul class="view-checks">
             <li v-for="item in viewTodo?.checklist ?? []" :key="item.id">
               <el-checkbox :model-value="item.done"
-                :disabled="!canEditTodos || checklistSavingId === item.id"
+                :disabled="!canEditTodos || checklistSavingId === item.id" :title="canEditTodos ? undefined : '没有勾选验收要点的权限'"
                 @change="(value: any) => toggleCheckInView(item, Boolean(value))">
                 {{ item.content }}
               </el-checkbox>
@@ -2322,7 +2368,7 @@ onMounted(async () => {
 
     <ul class="checklist">
       <li v-for="item in checklistTodo?.checklist ?? []" :key="item.id" class="checklist-item">
-        <el-checkbox :model-value="item.done" :disabled="!canEditTodos || checklistSavingId === item.id"
+        <el-checkbox :model-value="item.done" :disabled="!canEditTodos || checklistSavingId === item.id" :title="canEditTodos ? undefined : '没有勾选验收要点的权限'"
           @change="(value: any) => handleToggleCheckItem(item, Boolean(value))">
           {{ item.content }}
         </el-checkbox>
@@ -2365,7 +2411,7 @@ onMounted(async () => {
     <template #footer>
       <el-button @click="submitDialogVisible = false">取消</el-button>
 
-      <el-button type="primary" :loading="submitSubmitting" @click="handleSubmitTodo">
+      <el-button type="primary" :disabled="submitTarget?.canSubmit !== true" :loading="submitSubmitting" @click="handleSubmitTodo">
         确认提交
       </el-button>
     </template>
@@ -2424,6 +2470,24 @@ onMounted(async () => {
 </template>
 
 <style scoped>
+.capture-bar { padding: 22px 28px; background: var(--paper); border-bottom: 1px solid var(--rule); display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.capture-bar p { margin: 8px 0 0; font-size: 13px; color: var(--ink-3); }
+.capture-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.capture-files { padding: 12px 28px; border-bottom: 1px solid var(--rule); }
+
+.attendee-details { margin: 16px 0; border-bottom: 1px solid var(--rule-soft); padding-bottom: 14px; }
+.attendee-details > summary { cursor: pointer; color: var(--ink-2); font-size: 14px; }
+.attendee-details > summary span { margin-left: 12px; font-size: 13px; color: var(--ink-3); }
+.meeting-more { position: relative; }
+.meeting-more > summary { cursor: pointer; font-size: 14px; color: var(--ink-2); padding: 6px 10px; }
+.meeting-more-menu { position: absolute; top: 100%; right: 0; z-index: 25; display: grid; gap: 8px; min-width: 150px; padding: 12px; background: var(--paper); border: 1px solid var(--rule); border-radius: 8px; box-shadow: var(--el-box-shadow-light); }
+.meeting-more-menu .el-button { margin: 0; }
+.no-source-hint { font-size: 12px; color: var(--ink-3); white-space: nowrap; }
+.minutes .title-row { margin: 0 0 22px; }
+.minutes .doc-title { font-size: 26px; letter-spacing: 0; line-height: 1.5; }
+.minutes .field-k { font-size: 12px; }
+.minutes .field-v { font-size: 14px; }
+.minutes .sec-attendees { margin: 16px 0; }
 /* ---------- 回到上一页 ---------- */
 .back-row {
   display: flex;
@@ -3338,8 +3402,9 @@ onMounted(async () => {
   }
 
   .foot-actions {
-    flex-direction: column;
-    align-items: stretch;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: center;
 
     width: 100%;
     margin-left: 0;
@@ -3348,5 +3413,12 @@ onMounted(async () => {
   .foot-actions .el-button {
     width: 100%;
   }
+
+  .foot-meta {
+    flex: 0 0 auto;
+    min-width: 0;
+  }
+
+  .minutes .doc-title { font-size: 22px; }
 }
 </style>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { authStore } from '../stores/auth'
 import { fetchMe } from '../api/auth'
@@ -10,6 +10,8 @@ import {
   type MyTenant,
 } from '../api/tenants'
 import { recordingStatus } from '../composables/recordingStatus'
+import { selectRequestTenant } from '../api/request-context'
+import { canLeaveSpace } from '../composables/spaceLeaveGuard'
 
 /**
  * 空间切换器。
@@ -44,6 +46,7 @@ const load = async () => {
 }
 
 onMounted(load)
+watch(() => `${authStore.user?.id}:${authStore.user?.activeTenantId}`, load)
 
 /**
  * 切换空间后必须重新拉 /auth/me。
@@ -59,6 +62,11 @@ const refreshMe = async () => {
 
 const handleCommand = async (command: string) => {
   if (busy.value) return
+  if (recordingStatus.recording) {
+    ElMessage.warning('录音进行中，请先结束当前会议再切换空间')
+    return
+  }
+  if (!(await canLeaveSpace())) return
 
   if (command === 'create') {
     await handleCreate()
@@ -70,22 +78,11 @@ const handleCommand = async (command: string) => {
 
   if (!target || target.isActive) return
 
-  /**
-   * 录音中不许切。
-   *
-   * 会议的归属在开始录音那一刻就定了，中途切空间会让这场会的纪要
-   * 落到另一个空间里去 —— 用户不会意识到，事后也很难解释。
-   */
-  if (recordingStatus.recording) {
-    ElMessage.warning('录音进行中，请先结束当前会议再切换空间')
-    return
-  }
-
   busy.value = true
 
   try {
     const result = await switchTenant(target.id)
-
+    selectRequestTenant(authStore.user!.id, target.id)
     await refreshMe()
     await load()
 
@@ -125,7 +122,7 @@ const handleCreate = async () => {
 
   try {
     const created = await createTenant(name)
-
+    selectRequestTenant(authStore.user!.id, created.id)
     /** 后端建完会自动把当前空间切过去，这里同步前端状态 */
     await refreshMe()
     await load()

@@ -34,7 +34,7 @@ COPY src ./src
 # 因此这里给一个构建期占位串（不会跨阶段传递到 runtime）。
 ENV DATABASE_URL="postgresql://build:build@localhost:5432/build?schema=public"
 
-RUN npx prisma generate && npm run build
+RUN npx prisma generate --config prisma7.config.ts && npm run build
 
 # 裁掉 devDependencies，运行期只留生产依赖
 RUN npm prune --omit=dev
@@ -54,13 +54,14 @@ EXPOSE 3000
 # 直接 apk add 会挂在网络超时上，构建卡死在 runtime 阶段。
 # 先切到腾讯云镜像源；海外环境可删掉这段 sed 换回官方源。
 RUN sed -i s@dl-cdn.alpinelinux.org@mirrors.cloud.tencent.com@g /etc/apk/repositories \
-    && apk add --no-cache tzdata wget
+    && apk add --no-cache tzdata wget ffmpeg
 
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/package*.json ./
 COPY --from=builder /app/prisma ./prisma
 COPY --from=builder /app/prisma7.config.ts ./
+COPY scripts/check-recording.mjs ./scripts/check-recording.mjs
 
 RUN mkdir -p /app/uploads \
     && addgroup -S app && adduser -S app -G app \

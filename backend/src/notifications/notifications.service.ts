@@ -8,6 +8,7 @@ import { PrismaService } from '../common/prisma.service';
 import { MailService } from '../common/mail.service';
 import { JobRunService } from '../system/job-run.service';
 import { isSchedulerWorker } from '../common/worker-role';
+import { readableMeetingIds } from '../meetings/resource-scope';
 import {
   buildDigestHtml,
   buildDigestSubject,
@@ -176,7 +177,11 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
           continue;
         }
 
-        const claimed = await this.claim(rows.map((row) => row.id));
+        const allowed = await readableMeetingIds(this.prisma, userId, rows.map((row) => row.meetingId));
+        const revoked = rows.filter((row) => !allowed.has(row.meetingId));
+        if (revoked.length) await this.markHandled(revoked.map((row) => row.id));
+        skipped += revoked.length;
+        const claimed = await this.claim(rows.filter((row) => allowed.has(row.meetingId)).map((row) => row.id));
 
         if (!claimed.length) {
           continue;
